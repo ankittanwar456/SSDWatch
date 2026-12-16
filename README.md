@@ -67,10 +67,19 @@ For terminal use (`top`, `disks`, `run --dry-run`), there's also a separate
 command-line build, `dist/ssdwatch-cli-x64.exe` (or `-arm64`). It is never installed:
 run it from wherever you saved it.
 
-The setup files aren't code-signed, so SmartScreen may say "Windows protected your
+Unless the build was signed (below), SmartScreen may say "Windows protected your
 PC". Click **More info > Run anyway**. Some antivirus programs flag unsigned tools that
 watch and can stop other processes. If yours does, please report it to the vendor as a
 false positive.
+
+To sign the Windows files, install [jsign](https://ebourg.github.io/jsign/)
+(`brew install jsign`) and set these before running `./build.sh`:
+
+- `SIGN_KEYSTORE`: the keystore, such as a `.p12` file (unset: the build is unsigned)
+- `SIGN_STORETYPE`: jsign's store type, `PKCS12` by default (`TRUSTEDSIGNING`,
+  `CRYPTOCERTUM` and others work too)
+- `SIGN_STOREPASS`, `SIGN_ALIAS`, `SIGN_CERTFILE`: passed to jsign when set
+- `SIGN_TSAURL`: the timestamp server, DigiCert's by default
 
 ### Uninstall
 
