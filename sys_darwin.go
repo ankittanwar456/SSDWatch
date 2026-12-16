@@ -348,6 +348,8 @@ func notify(title, message string) {
 // runSetup exists for the Windows setup; macOS installs with `ssdwatch install`.
 func runSetup() bool { return false }
 
+func prepareConsole(string, []string) {}
+
 // keepAutostart has nothing to do: launchd restarts the agent itself.
 func keepAutostart() {}
 

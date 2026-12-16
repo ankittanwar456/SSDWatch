@@ -63,8 +63,14 @@ The watcher checks its sign-in entry when it starts and once an hour, and puts i
 if something removed or changed it. It writes the entry only when it is wrong. If you
 turn the watcher off in Task Manager's **Startup apps** tab, that choice is respected.
 
+For terminal use (`top`, `disks`, `run --dry-run`), there's also a separate
+command-line build, `dist/ssdwatch-cli-x64.exe` (or `-arm64`). It is never installed:
+run it from wherever you saved it.
+
 The setup files aren't code-signed, so SmartScreen may say "Windows protected your
-PC". Click **More info > Run anyway**.
+PC". Click **More info > Run anyway**. Some antivirus programs flag unsigned tools that
+watch and can stop other processes. If yours does, please report it to the vendor as a
+false positive.
 
 ### Uninstall
 

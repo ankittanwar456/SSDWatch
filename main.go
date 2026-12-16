@@ -3,10 +3,11 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 )
 
-const version = "1.0.1"
+const version = "1.0.2"
 
 const usage = `ssdwatch %s — warns you when an app writes a dangerous amount of data to your SSD.
 
@@ -30,6 +31,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, usage, version)
 		os.Exit(2)
 	}
+	prepareConsole(os.Args[1], os.Args[2:])
 	if err := dispatch(os.Args[1], os.Args[2:]); err != nil {
 		fmt.Fprintln(os.Stderr, "ssdwatch:", err)
 		os.Exit(1)
@@ -39,20 +41,17 @@ func main() {
 func dispatch(cmd string, args []string) error {
 	switch cmd {
 	case "run":
-		fs := flag.NewFlagSet("run", flag.ContinueOnError)
-		dryRun := fs.Bool("dry-run", false, "print warnings instead of showing dialogs, never terminate anything")
-		cfgPath := fs.String("config", "", "config file path")
-		if err := fs.Parse(args); err != nil {
+		opts, err := parseRunFlags(args, os.Stderr)
+		if err != nil {
 			return err
 		}
-		path := *cfgPath
+		path := opts.config
 		if path == "" {
-			var err error
 			if path, err = defaultConfigPath(); err != nil {
 				return err
 			}
 		}
-		return runDaemon(path, *dryRun)
+		return runDaemon(path, opts.dryRun)
 	case "top":
 		return runTop(args)
 	case "install":
@@ -81,6 +80,20 @@ func dispatch(cmd string, args []string) error {
 		fmt.Fprintf(os.Stderr, usage, version)
 		return fmt.Errorf("unknown command %q", cmd)
 	}
+}
+
+type runOptions struct {
+	dryRun bool
+	config string
+}
+
+func parseRunFlags(args []string, errOut io.Writer) (runOptions, error) {
+	var opts runOptions
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.BoolVar(&opts.dryRun, "dry-run", false, "print warnings instead of showing dialogs, never terminate anything")
+	fs.StringVar(&opts.config, "config", "", "config file path")
+	return opts, fs.Parse(args)
 }
 
 func printDisks() error {

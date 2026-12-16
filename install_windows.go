@@ -3,12 +3,13 @@
 package main
 
 import (
-	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -26,7 +27,6 @@ const (
 	keySetValue      = 0x0002
 	regSZ            = 1
 	regDWORD         = 4
-	createNoWindow   = 0x08000000
 	detachedProcess  = 0x00000008
 	mbYesNo          = 0x4
 	mbIconQuestion   = 0x20
@@ -147,12 +147,6 @@ func keepAutostart() {
 	}
 }
 
-func hiddenCommand(name string, args ...string) *exec.Cmd {
-	cmd := exec.Command(name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	return cmd
-}
-
 // stopInstalled ends every process running from the install folder except
 // this one (the watcher, an open live view), so its files can be replaced or
 // deleted, and waits for each to exit.
@@ -252,15 +246,9 @@ func placeFile(dst string, data []byte) error {
 	return err
 }
 
-type installFile struct {
-	name string // in the install folder
-	src  string // where data came from; a file is not rewritten onto itself
-	data []byte
-}
-
-// install puts the watcher in place, registers it to start at sign-in and
+// install puts the program in place, registers it to start at sign-in and
 // with Settings > Apps, adds Start menu shortcuts, and starts it.
-func install(files []installFile) (string, error) {
+func install(src string, data []byte) (string, error) {
 	dir, err := installDir()
 	if err != nil {
 		return "", err
@@ -272,27 +260,23 @@ func install(files []installFile) (string, error) {
 		resumeWatching(dir)
 		return "", err
 	}
-	size := 0
-	for _, f := range files {
-		size += len(f.data)
-		dst := filepath.Join(dir, f.name)
-		if strings.EqualFold(f.src, dst) {
-			continue
-		}
-		if err := placeFile(dst, f.data); err != nil {
+	gui := filepath.Join(dir, "ssdwatchw.exe")
+	if !strings.EqualFold(src, gui) {
+		if err := placeFile(gui, data); err != nil {
 			resumeWatching(dir)
-			return "", fmt.Errorf("copy %s: %w", f.name, err)
+			return "", fmt.Errorf("copy ssdwatchw.exe: %w", err)
 		}
 	}
-	gui := filepath.Join(dir, "ssdwatchw.exe")
+	os.Remove(filepath.Join(dir, "ssdwatch.exe")) // separate console program of 1.0.0 and 1.0.1
+	removeUninstallLeftovers(dir)
 	if err := regSetString(runKeyPath, runValueName, runCommand(gui)); err != nil {
 		resumeWatching(dir)
 		return "", err
 	}
-	registerUninstall(dir, uint32(size/1024))
+	registerUninstall(dir, uint32(len(data)/1024))
 	cfgPath, _ := defaultConfigPath()
 	_, _, _ = loadConfig(cfgPath) // creates the defaults the Settings shortcut opens
-	_ = createShortcuts(dir)
+	_ = createShortcuts(gui)
 	if err := startWatcher(gui); err != nil {
 		return "", fmt.Errorf("start watcher: %w", err)
 	}
@@ -316,9 +300,39 @@ func registerUninstall(dir string, sizeKB uint32) {
 	_ = regSetDWORD(uninstallKeyPath, "EstimatedSize", sizeKB)
 }
 
-// createShortcuts asks PowerShell's WScript.Shell to write the .lnk files,
-// which saves implementing the IShellLink COM interface here.
-func createShortcuts(dir string) error {
+var (
+	ole32                = systemDLL("ole32.dll")
+	procCoInitializeEx   = ole32.NewProc("CoInitializeEx")
+	procCoUninitialize   = ole32.NewProc("CoUninitialize")
+	procCoCreateInstance = ole32.NewProc("CoCreateInstance")
+
+	clsidShellLink = guid{0x00021401, 0, 0, [8]byte{0xC0, 0, 0, 0, 0, 0, 0, 0x46}}
+	iidShellLinkW  = guid{0x000214F9, 0, 0, [8]byte{0xC0, 0, 0, 0, 0, 0, 0, 0x46}}
+	iidPersistFile = guid{0x0000010B, 0, 0, [8]byte{0xC0, 0, 0, 0, 0, 0, 0, 0x46}}
+)
+
+const (
+	coinitApartmentThreaded = 0x2
+	clsctxInprocServer      = 0x1
+	rpcEChangedMode         = 0x80010106
+
+	// Vtable slots, counting IUnknown's QueryInterface, AddRef, Release as 0-2.
+	vtQueryInterface = 0
+	vtRelease        = 2
+	vtSetArguments   = 11 // IShellLinkW
+	vtSetPath        = 20 // IShellLinkW
+	vtSave           = 6  // IPersistFile
+)
+
+// comMethod returns slot index of a COM object's vtable.
+func comMethod(obj unsafe.Pointer, index uintptr) uintptr {
+	vtbl := *(*unsafe.Pointer)(obj)
+	return *(*uintptr)(unsafe.Add(vtbl, index*unsafe.Sizeof(uintptr(0))))
+}
+
+func failed(hr uintptr) bool { return int32(hr) < 0 }
+
+func createShortcuts(gui string) error {
 	menu, err := startMenuDir()
 	if err != nil {
 		return err
@@ -327,53 +341,84 @@ func createShortcuts(dir string) error {
 	if err != nil {
 		return err
 	}
-	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	if err := os.MkdirAll(menu, 0o755); err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
+	if failed(hr) && hr != rpcEChangedMode {
+		return fmt.Errorf("CoInitializeEx: 0x%x", hr)
+	}
+	if !failed(hr) {
+		defer procCoUninitialize.Call()
+	}
 	notepad := filepath.Join(filepath.Dir(systemDirectory()), "notepad.exe")
-	var script strings.Builder
-	fmt.Fprintf(&script, "$ErrorActionPreference='Stop';$w=New-Object -ComObject WScript.Shell;New-Item -ItemType Directory -Force -Path %s|Out-Null;", quote(menu))
-	for _, s := range [][3]string{
-		{"What is writing to disk", filepath.Join(dir, "ssdwatch.exe"), "top"},
+	for _, s := range shortcuts(gui, notepad, cfgPath) {
+		if err := saveShortcut(filepath.Join(menu, s[0]+".lnk"), s[1], s[2]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func shortcuts(gui, notepad, cfgPath string) [][3]string {
+	return [][3]string{
+		{"What is writing to disk", gui, "top"},
 		{"Settings", notepad, `"` + cfgPath + `"`},
 		{"Warning history", notepad, `"` + filepath.Join(filepath.Dir(cfgPath), "events.log") + `"`},
-	} {
-		fmt.Fprintf(&script, "$s=$w.CreateShortcut(%s);$s.TargetPath=%s;$s.Arguments=%s;$s.Save();",
-			quote(filepath.Join(menu, s[0]+".lnk")), quote(s[1]), quote(s[2]))
-	}
-	u := utf16.Encode([]rune(script.String()))
-	encoded := base64.StdEncoding.EncodeToString(unsafe.Slice((*byte)(unsafe.Pointer(&u[0])), len(u)*2))
-	ps := filepath.Join(systemDirectory(), `WindowsPowerShell\v1.0\powershell.exe`)
-	cmd := hiddenCommand(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(time.Minute):
-		_ = cmd.Process.Kill()
-		return fmt.Errorf("creating shortcuts timed out")
 	}
 }
 
-// installAgent is the console `ssdwatch install`: it installs the
-// ssdwatchw.exe found next to it.
+func saveShortcut(lnk, target, args string) error {
+	var link unsafe.Pointer
+	hr, _, _ := procCoCreateInstance.Call(uintptr(unsafe.Pointer(&clsidShellLink)), 0, clsctxInprocServer,
+		uintptr(unsafe.Pointer(&iidShellLinkW)), uintptr(unsafe.Pointer(&link)))
+	if failed(hr) || link == nil {
+		return fmt.Errorf("create shell link: 0x%x", hr)
+	}
+	defer syscall.SyscallN(comMethod(link, vtRelease), uintptr(link))
+
+	t, _ := syscall.UTF16PtrFromString(target)
+	if hr, _, _ := syscall.SyscallN(comMethod(link, vtSetPath), uintptr(link), uintptr(unsafe.Pointer(t))); failed(hr) {
+		return fmt.Errorf("set shortcut target: 0x%x", hr)
+	}
+	a, _ := syscall.UTF16PtrFromString(args)
+	if hr, _, _ := syscall.SyscallN(comMethod(link, vtSetArguments), uintptr(link), uintptr(unsafe.Pointer(a))); failed(hr) {
+		return fmt.Errorf("set shortcut arguments: 0x%x", hr)
+	}
+	var file unsafe.Pointer
+	hr, _, _ = syscall.SyscallN(comMethod(link, vtQueryInterface), uintptr(link),
+		uintptr(unsafe.Pointer(&iidPersistFile)), uintptr(unsafe.Pointer(&file)))
+	if failed(hr) || file == nil {
+		return fmt.Errorf("query IPersistFile: 0x%x", hr)
+	}
+	defer syscall.SyscallN(comMethod(file, vtRelease), uintptr(file))
+	p, _ := syscall.UTF16PtrFromString(lnk)
+	if hr, _, _ := syscall.SyscallN(comMethod(file, vtSave), uintptr(file), uintptr(unsafe.Pointer(p)), 1); failed(hr) {
+		return fmt.Errorf("save shortcut: 0x%x", hr)
+	}
+	return nil
+}
+
+// guiBuild is set by build.sh for the windowless program; only that one may
+// be installed, or a console window would open at every sign-in.
+var guiBuild string
+
+// installAgent is `ssdwatchw.exe install`: a setup without the dialogs.
 func installAgent() error {
+	if guiBuild != "yes" {
+		return fmt.Errorf("this is the command-line tool; install with SSDWriteWatcher-Setup instead")
+	}
 	self, err := executablePath()
 	if err != nil {
 		return err
 	}
-	guiSrc := filepath.Join(filepath.Dir(self), "ssdwatchw.exe")
-	gui, err := os.ReadFile(guiSrc)
-	if err != nil {
-		return fmt.Errorf("ssdwatchw.exe must be next to %s; or run SSDWriteWatcher-Setup instead", self)
-	}
-	cli, err := os.ReadFile(self)
+	data, err := os.ReadFile(self)
 	if err != nil {
 		return err
 	}
-	if _, err := install([]installFile{{"ssdwatchw.exe", guiSrc, gui}, {"ssdwatch.exe", self, cli}}); err != nil {
+	if _, err := install(self, data); err != nil {
 		return err
 	}
 	cfgPath, _ := defaultConfigPath()
@@ -381,11 +426,11 @@ func installAgent() error {
 	return nil
 }
 
-// runSetup is what the setup does when it is opened from Explorer. Only a
-// setup build carries the console program; any other build returns false.
+// runSetup is what the program does when opened from Explorer with no
+// arguments: install itself, or, as the installed copy, make sure it runs.
 func runSetup() bool {
-	if len(cliPayload) == 0 {
-		return false
+	if hasConsole() {
+		return false // started from a terminal: show the usage instead
 	}
 	self, err := executablePath()
 	if err != nil {
@@ -394,7 +439,6 @@ func runSetup() bool {
 	}
 	dir, _ := installDir()
 	if strings.EqualFold(self, filepath.Join(dir, "ssdwatchw.exe")) {
-		// The installed copy was opened by hand: make sure it's watching.
 		_ = startWatcher(self)
 		messageBox(productName, productName+" is installed and watching your drives. It starts by itself every time you sign in.\n\n"+
 			"Open "+productName+" from the Start menu to see what is writing to disk or to change the limits.", mbOK|mbIconInformation)
@@ -405,9 +449,9 @@ func runSetup() bool {
 	if messageBox(productName+" Setup", ask, mbOKCancel|mbIconInformation) != idOK {
 		return true
 	}
-	gui, err := os.ReadFile(self)
+	data, err := os.ReadFile(self)
 	if err == nil {
-		_, err = install([]installFile{{"ssdwatchw.exe", self, gui}, {"ssdwatch.exe", "", cliPayload}})
+		_, err = install(self, data)
 	}
 	if err != nil {
 		messageBox(productName+" Setup", "Setup could not finish: "+err.Error(), mbOK|mbIconWarning)
@@ -449,21 +493,28 @@ func uninstall(gui bool) error {
 	_ = regDeleteValue(approvedKeyPath, runValueName)
 	regDeleteKey(uninstallKeyPath)
 	if menu, err := startMenuDir(); err == nil {
-		for _, name := range []string{"What is writing to disk", "Settings", "Warning history"} {
-			os.Remove(filepath.Join(menu, name+".lnk"))
+		for _, s := range shortcuts("", "", "") {
+			os.Remove(filepath.Join(menu, s[0]+".lnk"))
 		}
 		os.Remove(menu)
 	}
 
 	self, _ := executablePath()
-	var later []string
+	var left []string
 	for _, name := range []string{"ssdwatchw.exe", "ssdwatch.exe"} {
 		path := filepath.Join(dir, name)
 		os.Remove(path + ".new")
-		if strings.EqualFold(path, self) || !removeSoon(path) {
-			later = append(later, path)
+		gone := false
+		if strings.EqualFold(path, self) {
+			gone = moveAside(path)
+		} else {
+			gone = removeSoon(path)
+		}
+		if !gone {
+			left = append(left, path)
 		}
 	}
+	os.Remove(dir)
 
 	cfgDir, _ := appDir()
 	message := productName + " is uninstalled."
@@ -475,15 +526,13 @@ func uninstall(gui bool) error {
 	} else {
 		message += "\nYour settings and warning history are still in " + cfgDir
 	}
+	if len(left) > 0 {
+		message += "\n\nWindows would not let these be removed; you can delete them yourself:\n" + strings.Join(left, "\n")
+	}
 	if gui {
 		messageBox(productName, message, mbOK|mbIconInformation)
 	} else {
 		fmt.Println(message)
-	}
-	if len(later) > 0 {
-		deleteAfterExit(later, dir)
-	} else {
-		os.Remove(dir)
 	}
 	return nil
 }
@@ -498,19 +547,102 @@ func removeSoon(path string) bool {
 	return false
 }
 
-// deleteAfterExit removes files Windows won't delete while this process runs
-// (its own executable), from a hidden cmd.exe that waits for it to exit.
-func deleteAfterExit(files []string, dir string) {
-	cmdExe := filepath.Join(systemDirectory(), "cmd.exe")
-	var line strings.Builder
-	fmt.Fprintf(&line, `"%s" /d /s /c "ping -n 4 127.0.0.1 >nul`, cmdExe)
-	for _, f := range files {
-		fmt.Fprintf(&line, ` & del /f /q "%s"`, f)
+const leftoverPattern = "SSDWriteWatcher-removed-*.exe"
+
+// leftoverDirs are where a running uninstaller can be moved: the temp folder,
+// which Windows cleans up, else the install folder's parent, which is always
+// on the same drive (a move can't cross drives).
+func leftoverDirs(installDir string) []string {
+	return []string{os.TempDir(), filepath.Dir(installDir)}
+}
+
+// moveAside moves the running uninstaller out of the install folder. Windows
+// won't delete a running program, but it can move one; the next install
+// removes it.
+func moveAside(path string) bool {
+	for _, dir := range leftoverDirs(filepath.Dir(path)) {
+		f, err := os.CreateTemp(dir, leftoverPattern)
+		if err != nil {
+			continue
+		}
+		f.Close()
+		if os.Rename(path, f.Name()) == nil {
+			return true
+		}
+		os.Remove(f.Name())
 	}
-	fmt.Fprintf(&line, ` & rmdir "%s""`, dir)
-	cmd := exec.Command(cmdExe)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: line.String(), CreationFlags: createNoWindow}
-	if cmd.Start() == nil {
-		_ = cmd.Process.Release()
+	return false
+}
+
+func removeUninstallLeftovers(installDir string) {
+	for _, dir := range leftoverDirs(installDir) {
+		matches, _ := filepath.Glob(filepath.Join(dir, leftoverPattern))
+		for _, m := range matches {
+			os.Remove(m) // one still running stays until next time
+		}
 	}
+}
+
+var (
+	procAllocConsole  = kernel32.NewProc("AllocConsole")
+	procAttachConsole = kernel32.NewProc("AttachConsole")
+)
+
+const attachParentProcess = ^uintptr(0) // (DWORD)-1
+
+// prepareConsole gives the windowless program somewhere to print: the live
+// view opens its own console window, and other text commands print to the
+// terminal they were started from, if any. Output already redirected to a
+// file or pipe is left where it goes.
+func prepareConsole(cmd string, args []string) {
+	if hasConsole() {
+		return
+	}
+	needOut, needErr, needIn := !stdHandleSet(syscall.STD_OUTPUT_HANDLE), !stdHandleSet(syscall.STD_ERROR_HANDLE), !stdHandleSet(syscall.STD_INPUT_HANDLE)
+	switch {
+	case cmd == "run" && isDryRun(args):
+		// Attach even when output is redirected, so Ctrl+C in that terminal stops it.
+		if ok, _, _ := procAttachConsole.Call(attachParentProcess); ok == 0 {
+			return
+		}
+	case cmd == "run" || cmd == "uninstall" || cmd == "test-alert":
+		return // the background watcher and the dialogs need no console
+	case !needOut && !needErr:
+		return
+	case cmd == "top":
+		if ok, _, _ := procAllocConsole.Call(); ok == 0 {
+			return
+		}
+	default:
+		if ok, _, _ := procAttachConsole.Call(attachParentProcess); ok == 0 {
+			return
+		}
+	}
+	if needOut || needErr {
+		if out, err := os.OpenFile("CONOUT$", os.O_RDWR, 0); err == nil {
+			if needOut {
+				os.Stdout = out
+			}
+			if needErr {
+				os.Stderr = out
+			}
+		}
+	}
+	if needIn {
+		if in, err := os.OpenFile("CONIN$", os.O_RDWR, 0); err == nil {
+			os.Stdin = in
+		}
+	}
+}
+
+func isDryRun(args []string) bool {
+	opts, err := parseRunFlags(args, io.Discard)
+	return err == nil && opts.dryRun
+}
+
+// stdHandleSet reports whether the process was started with this standard
+// handle pointing somewhere, such as a file it was redirected to.
+func stdHandleSet(which int) bool {
+	h, err := syscall.GetStdHandle(which)
+	return err == nil && h != 0 && h != syscall.InvalidHandle
 }
