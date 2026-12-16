@@ -168,6 +168,63 @@ func runSetup() bool {
 	return true
 }
 
+// stopAgent is what the installer runs before it replaces or removes the
+// program: it ends every other process running from the install folder.
+func stopAgent() error {
+	dir, err := installDir()
+	if err != nil {
+		return err
+	}
+	src, err := newSource()
+	if err != nil {
+		return err
+	}
+	defer src.close()
+	procs, err := src.processes(nil)
+	if err != nil {
+		return err
+	}
+	self := int32(os.Getpid())
+	var stuck []string
+	for _, p := range procs {
+		if p.PID == self {
+			continue
+		}
+		h, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(p.PID))
+		if err != nil {
+			continue
+		}
+		path := src.imagePath(h)
+		syscall.CloseHandle(h)
+		if path == "" || !strings.EqualFold(filepath.Dir(path), dir) {
+			continue
+		}
+		if !stopProcess(p) {
+			stuck = append(stuck, fmt.Sprintf("%s (pid %d)", filepath.Base(path), p.PID))
+		}
+	}
+	if len(stuck) > 0 {
+		return fmt.Errorf("could not close %s", strings.Join(stuck, ", "))
+	}
+	return nil
+}
+
+func stopProcess(p procCounter) bool {
+	h, err := syscall.OpenProcess(processTerminate|processQueryLimitedInformation|syscall.SYNCHRONIZE, false, uint32(p.PID))
+	if err != nil {
+		return false
+	}
+	defer syscall.CloseHandle(h)
+	if !sameProcess(h, p.Start) {
+		return true // already gone, and the PID now belongs to someone else
+	}
+	if err := syscall.TerminateProcess(h, 1); err != nil {
+		return false
+	}
+	event, err := syscall.WaitForSingleObject(h, 5000)
+	return err == nil && event == syscall.WAIT_OBJECT_0
+}
+
 // uninstallAgent hands over to Windows Installer, as Settings > Apps does.
 func uninstallAgent() error {
 	code, err := installedProductCode()

@@ -49,13 +49,51 @@
     </Feature>
 
     <!-- The running watcher holds its file and would put the sign-in entry back. -->
-    <CustomAction Id="FindTaskkill" Property="TASKKILL" Value="[SystemFolder]taskkill.exe" />
-    <CustomAction Id="StopWatcher" Property="TASKKILL" ExeCommand="/F /IM ssdwatchw.exe" Return="ignore" />
-    <CustomAction Id="StartWatcher" FileKey="ssdwatchw.exe" ExeCommand="run" Return="asyncNoWait" />
+    <!-- Stop the running watcher, which holds its file and would put the sign-in
+         entry back. The program does it, so no console window flashes. -->
+    <CustomAction Id="StopWatcher" FileKey="ssdwatchw.exe" ExeCommand="stop" Return="ignore" />
+    <CustomAction Id="StartWatcher" FileKey="ssdwatchw.exe" ExeCommand="run --installed" Return="asyncNoWait" />
     <InstallExecuteSequence>
-      <Custom Action="FindTaskkill" Before="StopWatcher" />
-      <Custom Action="StopWatcher" Before="InstallValidate" />
+      <Custom Action="StopWatcher" After="CostFinalize">Installed OR WIX_UPGRADE_DETECTED OR WIX_SAME_VERSION_UPGRADE_DETECTED</Custom>
       <Custom Action="StartWatcher" After="InstallFinalize">NOT (REMOVE~="ALL")</Custom>
     </InstallExecuteSequence>
+
+    <!-- WixUI_Minimal without its license page: Welcome, Ready to install,
+         progress, then a finish page that says what was set up. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="SSD Write Watcher is now running in the background. It starts by itself every time you sign in and warns you when an app writes a dangerous amount of data to your SSD.&#13;&#10;&#13;&#10;Open it from Start menu &gt; SSD Write Watcher." />
+    <UIRef Id="SetupUI" />
   </Product>
+
+  <Fragment>
+    <UI Id="SetupUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="Minimal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+      <DialogRef Id="OutOfDiskDlg" />
+      <DialogRef Id="OutOfRbDiskDlg" />
+      <DialogRef Id="WaitForCostingDlg" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Fragment>
 </Wix>

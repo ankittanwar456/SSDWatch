@@ -57,7 +57,7 @@ for arch in amd64 arm64; do
   go run ./tools/winres -arch "$arch" -version "$version" -o "$syso" -ico "$work/app.ico"
   CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build -trimpath -ldflags "$WIN_LDFLAGS -H=windowsgui -X main.guiBuild=yes" -o "$gui" .
   sign "$gui"
-  wixl -a "$msiarch" -D Version="$version" -D Exe="$gui" -D Icon="$work/app.ico" \
+  wixl --ext ui -a "$msiarch" -D Version="$version" -D Exe="$gui" -D Icon="$work/app.ico" \
     -o "dist/SSDWriteWatcher-$name.msi" installer/SSDWriteWatcher.wxs
   sign "dist/SSDWriteWatcher-$name.msi"
   go run ./tools/winres -arch "$arch" -version "$version" -file "ssdwatch-cli-$name.exe" -desc "SSD Write Watcher command-line tool" -o "$syso"

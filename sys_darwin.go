@@ -353,6 +353,13 @@ func prepareConsole(string, []string) {}
 // keepAutostart has nothing to do: launchd restarts the agent itself.
 func keepAutostart() {}
 
+// announceInstalled and stopAgent serve the Windows installer.
+func announceInstalled() {}
+
+func stopAgent() error {
+	return fmt.Errorf("stop is for the Windows installer; use launchctl on macOS")
+}
+
 func clearScreen() { os.Stdout.WriteString("\033[H\033[2J") }
 
 const launchLabel = "com.ssdwritewatcher.agent"

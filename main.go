@@ -7,7 +7,7 @@ import (
 	"os"
 )
 
-const version = "1.0.3"
+const version = "1.0.4"
 
 const usage = `ssdwatch %s — warns you when an app writes a dangerous amount of data to your SSD.
 
@@ -51,7 +51,12 @@ func dispatch(cmd string, args []string) error {
 				return err
 			}
 		}
+		if opts.installed {
+			announceInstalled()
+		}
 		return runDaemon(path, opts.dryRun)
+	case "stop":
+		return stopAgent()
 	case "top":
 		return runTop(args)
 	case "install":
@@ -83,8 +88,9 @@ func dispatch(cmd string, args []string) error {
 }
 
 type runOptions struct {
-	dryRun bool
-	config string
+	dryRun    bool
+	config    string
+	installed bool
 }
 
 func parseRunFlags(args []string, errOut io.Writer) (runOptions, error) {
@@ -93,6 +99,7 @@ func parseRunFlags(args []string, errOut io.Writer) (runOptions, error) {
 	fs.SetOutput(errOut)
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "print warnings instead of showing dialogs, never terminate anything")
 	fs.StringVar(&opts.config, "config", "", "config file path")
+	fs.BoolVar(&opts.installed, "installed", false, "announce that the installer just set it up")
 	return opts, fs.Parse(args)
 }
 

@@ -49,10 +49,12 @@ a LaunchAgent, so the watcher starts now and at every login.
 - `dist/SSDWriteWatcher-x64.msi` for most PCs (Intel and AMD)
 - `dist/SSDWriteWatcher-arm64.msi` for ARM laptops (Snapdragon)
 
-Copy it to the PC and double-click it. It installs for your account only and needs no
-admin rights. It puts the watcher in `%LOCALAPPDATA%\SSDWriteWatcher\`, registers it
-to start at every sign-in, adds it to **Settings > Apps**, and starts it. Opening a
-newer `.msi` later upgrades it in place, including over a 1.0.x install.
+Copy it to the PC and double-click it, then click **Next** and **Install**. It installs
+for your account only and needs no admin rights. It puts the watcher in
+`%LOCALAPPDATA%\SSDWriteWatcher\`, registers it to start at every sign-in, adds it to
+**Settings > Apps**, and starts it. The last page of the installer and a Windows
+notification both say it is running. Opening a newer `.msi` later upgrades it in place.
+If 1.0.3 is installed, uninstall it first: its installer can't hand over to a newer one.
 
 The Start menu gets a **SSD Write Watcher** folder with:
 
