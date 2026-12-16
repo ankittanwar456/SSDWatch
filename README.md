@@ -1,0 +1,137 @@
+# SSD Write Watcher
+
+A small background watcher for macOS and Windows. It warns you when an app writes
+an abnormal amount of data to your SSD, so a runaway bug gets stopped after a few
+gigabytes instead of hundreds of terabytes.
+
+It runs with about 10 MB of memory and near-zero CPU. Every 10 seconds it reads one
+write counter per process and one per disk, then compares rolling 1-hour and
+24-hour totals against your limits.
+
+## What happens when something goes wrong
+
+When an app goes over a limit, a dialog names it and shows how much it wrote, how
+fast it is writing now, and which processes are doing it. You pick one of:
+
+| Choice | macOS button | Windows button | Effect |
+|---|---|---|---|
+| Quit it | Quit Processes | Yes | Terminates the processes writing right now. If they come back and keep writing, you get warned again. |
+| Remind me later | Remind Me Later | No | Asks again after `remindAfterMinutes` (default 60) if it is still over the limit. |
+| Mute for a day | Mute 24h | Cancel | No warnings, and no auto-quit, for this app for 24 hours. |
+
+Helper processes count toward their app. For example, every `Antigravity Helper`
+process counts as Antigravity, and WebView2 processes on Windows count toward the
+app that started them.
+
+A second check watches the total written to the disks themselves. It catches writers
+the per-app check can't see: system processes, other users' processes, and processes
+that start and exit between two samples.
+
+## Install
+
+### macOS
+
+```bash
+./build.sh
+```
+
+```bash
+dist/macos/ssdwatch install
+```
+
+This copies the binary to `~/Library/Application Support/SSDWriteWatcher/` and adds
+a LaunchAgent, so the watcher starts now and at every login.
+
+### Windows
+
+`./build.sh` (on a Mac) makes one setup file per kind of PC:
+
+- `dist/SSDWriteWatcher-Setup-x64.exe` for most PCs (Intel and AMD)
+- `dist/SSDWriteWatcher-Setup-arm64.exe` for ARM laptops (Snapdragon)
+
+Copy it to the PC and double-click it. It installs for your account only and needs no
+admin rights. It copies the watcher to `%LOCALAPPDATA%\SSDWriteWatcher\`, registers it
+to start at every sign-in, adds it to **Settings > Apps**, and starts it.
+
+The Start menu gets a **SSD Write Watcher** folder with:
+
+- **What is writing to disk**: the live `top` view
+- **Settings**: opens `config.json` in Notepad
+- **Warning history**: opens `events.log`
+
+The watcher checks its sign-in entry when it starts and once an hour, and puts it back
+if something removed or changed it. It writes the entry only when it is wrong. If you
+turn the watcher off in Task Manager's **Startup apps** tab, that choice is respected.
+
+The setup files aren't code-signed, so SmartScreen may say "Windows protected your
+PC". Click **More info > Run anyway**.
+
+### Uninstall
+
+- **macOS:** `ssdwatch uninstall`
+- **Windows:** **Settings > Apps > SSD Write Watcher > Uninstall**. It asks whether to
+  delete your settings and warning history too.
+
+## Find what's writing right now
+
+```bash
+ssdwatch top
+```
+
+This is a live table of processes by current write speed. `ssdwatch top --sort total`
+ranks by bytes written since each process started instead, which is the quickest way
+to spot an app that has been quietly writing for days.
+
+## Settings
+
+`ssdwatch config` prints the file locations:
+
+- macOS: `~/Library/Application Support/SSDWriteWatcher/config.json`
+- Windows: `%APPDATA%\SSDWriteWatcher\config.json`
+
+Changes are picked up within a minute, with no restart.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `pollSeconds` | 10 | Seconds between samples (2–300) |
+| `appHourLimitGB` | 20 | Warn when one app writes this much within an hour |
+| `appDayLimitGB` | 100 | Warn when one app writes this much within 24 hours |
+| `diskHourLimitGB` | 60 | Warn when the disks take this much within an hour |
+| `diskDayLimitGB` | 400 | Warn when the disks take this much within 24 hours |
+| `autoQuitProcessHourLimitGB` | 0 (off) | Terminate any single process that writes more than this in an hour, then tell you. It is judged per process, so a process is never killed because of what other processes wrote |
+| `remindAfterMinutes` | 60 | Delay for "Remind me later" |
+| `includeExternalDisks` | true | Count external drives (USB, Thunderbolt, SD) in the disk totals |
+| `ignore` | `[]` | App names never to warn about, as shown in the dialog (for example `"Time Machine"`) |
+
+Set a limit to 0 to turn it off. Warnings and actions are logged to `events.log`
+next to the config file.
+
+## Its own disk writes
+
+The watcher only reads system counters, so in normal running it writes nothing.
+It writes only:
+
+- one short line in `events.log` when it starts, stops, warns you, or acts on a choice
+- the default `config.json`, once, if the file is missing
+- on Windows, its sign-in entry, only when that entry is missing or wrong
+
+A problem that repeats every sample (for example, the process list can't be read) is
+logged at most once an hour. The log is capped at two 1 MB files.
+
+`ssdwatch run --dry-run` runs in the foreground, prints warnings instead of showing
+dialogs, and never terminates anything. `ssdwatch test-alert` shows a sample dialog.
+
+## Limits worth knowing
+
+- **macOS:** a normal user can only read the per-process counters of its own
+  processes. System processes still count in the whole-disk check.
+- **Windows:** per-process numbers are write requests made by the process. They can
+  include pipe and device writes, not just files. The whole-disk check uses Windows'
+  physical disk counters. Builds are 64-bit only. The Windows build compiles and
+  passes vet, but has not been run on a real Windows machine yet.
+- Processes count together only when they certainly run the same program: an app
+  and its helpers, or the same script or file given by full path. Anything less
+  certain (a relative script, inline code, an unfamiliar launcher) is judged on its
+  own, so unrelated programs are never added together.
+- Totals restart when the watcher restarts. Writes from before it started are never
+  counted.
