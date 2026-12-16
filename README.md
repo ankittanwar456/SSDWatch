@@ -135,3 +135,8 @@ dialogs, and never terminates anything. `ssdwatch test-alert` shows a sample dia
   own, so unrelated programs are never added together.
 - Totals restart when the watcher restarts. Writes from before it started are never
   counted.
+
+## License
+
+Apache License 2.0: free to use, change and share, including commercially. See
+[LICENSE](LICENSE).
