@@ -464,7 +464,8 @@ func runSetup() bool {
 }
 
 func uninstallAgent() error {
-	gui := !hasConsole()
+	// Not !hasConsole(): a console started without a window (CI, services) has none.
+	gui := guiBuild == "yes"
 	if gui && messageBox(productName, "Uninstall "+productName+"?\n\nIt will stop watching your drives and will no longer start when you sign in.",
 		mbOKCancel|mbIconWarning|mbDefButton2) != idOK {
 		return nil
