@@ -44,14 +44,15 @@ a LaunchAgent, so the watcher starts now and at every login.
 
 ### Windows
 
-`./build.sh` (on a Mac) makes one setup file per kind of PC:
+`./build.sh` (on a Mac, with `brew install msitools`) makes one installer per kind of PC:
 
-- `dist/SSDWriteWatcher-Setup-x64.exe` for most PCs (Intel and AMD)
-- `dist/SSDWriteWatcher-Setup-arm64.exe` for ARM laptops (Snapdragon)
+- `dist/SSDWriteWatcher-x64.msi` for most PCs (Intel and AMD)
+- `dist/SSDWriteWatcher-arm64.msi` for ARM laptops (Snapdragon)
 
 Copy it to the PC and double-click it. It installs for your account only and needs no
-admin rights. It copies the watcher to `%LOCALAPPDATA%\SSDWriteWatcher\`, registers it
-to start at every sign-in, adds it to **Settings > Apps**, and starts it.
+admin rights. It puts the watcher in `%LOCALAPPDATA%\SSDWriteWatcher\`, registers it
+to start at every sign-in, adds it to **Settings > Apps**, and starts it. Opening a
+newer `.msi` later upgrades it in place, including over a 1.0.x install.
 
 The Start menu gets a **SSD Write Watcher** folder with:
 
@@ -84,8 +85,9 @@ To sign the Windows files, install [jsign](https://ebourg.github.io/jsign/)
 ### Uninstall
 
 - **macOS:** `ssdwatch uninstall`
-- **Windows:** **Settings > Apps > SSD Write Watcher > Uninstall**. It asks whether to
-  delete your settings and warning history too.
+- **Windows:** **Settings > Apps > SSD Write Watcher > Uninstall**. Your settings and
+  warning history stay in `%APPDATA%\SSDWriteWatcher\`; delete that folder to remove
+  them too.
 
 ## Find what's writing right now
 

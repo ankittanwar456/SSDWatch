@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Per-user installer: Windows Installer, not the program, copies the files and
+     writes the sign-in entry, so antivirus doesn't see an unknown program
+     installing and starting itself. build.sh builds it with wixl. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="SSD Write Watcher" Language="1033" Version="$(var.Version)"
+           Manufacturer="SSD Write Watcher" UpgradeCode="8C836E56-7B06-4814-974C-FE64FC4AEECB">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+             Description="SSD Write Watcher" Comments="Warns when an app writes too much to your SSD" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of SSD Write Watcher is already installed." />
+    <Media Id="1" Cabinet="app.cab" EmbedCab="yes" />
+
+    <Icon Id="app.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="app.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/ankittanwar456/SSDWatch" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLDIR" Name="SSDWriteWatcher">
+          <Component Id="Program" Guid="6037CF5E-1068-44A1-B554-04C1AC8D0E3B">
+            <RegistryValue Root="HKCU" Key="Software\SSDWriteWatcher" Name="Program" Type="integer" Value="1" KeyPath="yes" />
+            <File Id="ssdwatchw.exe" Name="ssdwatchw.exe" Source="$(var.Exe)" />
+            <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="SSDWriteWatcher"
+                           Type="string" Value="&quot;[#ssdwatchw.exe]&quot; run" />
+            <RemoveFolder Id="RemoveInstallDir" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="MenuDir" Name="SSD Write Watcher">
+          <Component Id="Shortcuts" Guid="24C0365B-0945-4ADD-98AA-4E2A89912E91">
+            <RegistryValue Root="HKCU" Key="Software\SSDWriteWatcher" Name="Shortcuts" Type="integer" Value="1" KeyPath="yes" />
+            <Shortcut Id="Top" Name="What is writing to disk" Target="[#ssdwatchw.exe]" Arguments="top" WorkingDirectory="INSTALLDIR" />
+            <Shortcut Id="Settings" Name="Settings" Target="[WindowsFolder]notepad.exe"
+                      Arguments="&quot;[AppDataFolder]SSDWriteWatcher\config.json&quot;" />
+            <Shortcut Id="History" Name="Warning history" Target="[WindowsFolder]notepad.exe"
+                      Arguments="&quot;[AppDataFolder]SSDWriteWatcher\events.log&quot;" />
+            <RemoveFolder Id="RemoveMenuDir" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="Program" />
+      <ComponentRef Id="Shortcuts" />
+    </Feature>
+
+    <!-- The running watcher holds its file and would put the sign-in entry back. -->
+    <CustomAction Id="FindTaskkill" Property="TASKKILL" Value="[SystemFolder]taskkill.exe" />
+    <CustomAction Id="StopWatcher" Property="TASKKILL" ExeCommand="/F /IM ssdwatchw.exe" Return="ignore" />
+    <CustomAction Id="StartWatcher" FileKey="ssdwatchw.exe" ExeCommand="run" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="FindTaskkill" Before="StopWatcher" />
+      <Custom Action="StopWatcher" Before="InstallValidate" />
+      <Custom Action="StartWatcher" After="InstallFinalize">NOT (REMOVE~="ALL")</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

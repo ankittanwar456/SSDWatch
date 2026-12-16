@@ -20,10 +20,11 @@ if [ "$(uname)" = Darwin ]; then
   codesign --force --sign - dist/macos/ssdwatch
 fi
 
-# The Windows setup is the windowless program itself: opened from Explorer it
-# installs itself. ssdwatch-cli is the same program built for terminals; it is
-# a separate download and is never installed. The .syso adds icon, version
-# info and manifest.
+# The Windows installer is an MSI holding the windowless program, built with
+# wixl (brew install msitools) from installer/SSDWriteWatcher.wxs.
+# ssdwatch-cli is the same program built for terminals; it is a separate
+# download and is never installed. The .syso adds icon, version info and
+# manifest.
 #
 # Signing needs jsign (brew install jsign) and SIGN_KEYSTORE; see README.
 sign() {
@@ -40,14 +41,25 @@ sign() {
     --name "SSD Write Watcher" --url "https://github.com/ankittanwar456/SSDWatch" "$file"
 }
 
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 version=$(sed -n 's/^const version = "\(.*\)"/\1/p' main.go)
 for arch in amd64 arm64; do
   name=x64
-  [ "$arch" = arm64 ] && name=arm64
+  msiarch=x64
+  if [ "$arch" = arm64 ]; then
+    # wixl can't make ARM64 packages; a 32-bit one installs the ARM64 program fine.
+    name=arm64
+    msiarch=x86
+  fi
   syso="rsrc_windows_$arch.syso"
-  go run ./tools/winres -arch "$arch" -version "$version" -o "$syso"
-  CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build -trimpath -ldflags "$WIN_LDFLAGS -H=windowsgui -X main.guiBuild=yes" -o "dist/SSDWriteWatcher-Setup-$name.exe" .
-  sign "dist/SSDWriteWatcher-Setup-$name.exe"
+  gui="$work/ssdwatchw-$name.exe"
+  go run ./tools/winres -arch "$arch" -version "$version" -o "$syso" -ico "$work/app.ico"
+  CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build -trimpath -ldflags "$WIN_LDFLAGS -H=windowsgui -X main.guiBuild=yes" -o "$gui" .
+  sign "$gui"
+  wixl -a "$msiarch" -D Version="$version" -D Exe="$gui" -D Icon="$work/app.ico" \
+    -o "dist/SSDWriteWatcher-$name.msi" installer/SSDWriteWatcher.wxs
+  sign "dist/SSDWriteWatcher-$name.msi"
   go run ./tools/winres -arch "$arch" -version "$version" -file "ssdwatch-cli-$name.exe" -desc "SSD Write Watcher command-line tool" -o "$syso"
   CGO_ENABLED=0 GOOS=windows GOARCH=$arch go build -trimpath -ldflags "$WIN_LDFLAGS" -o "dist/ssdwatch-cli-$name.exe" .
   sign "dist/ssdwatch-cli-$name.exe"

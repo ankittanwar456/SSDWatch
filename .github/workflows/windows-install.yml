@@ -5,64 +5,106 @@ on:
   workflow_dispatch:
 
 jobs:
-  install:
-    runs-on: windows-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        shell: pwsh
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      - run: brew install msitools
+      - run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: |
+            dist/*.msi
+            dist/*.exe
 
-      - name: Build
-        shell: bash
-        run: ./build.sh
+  install:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      MSI: dist\SSDWriteWatcher-x64.msi
+      UPGRADE_CODE: '{8C836E56-7B06-4814-974C-FE64FC4AEECB}'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
 
       - name: Defender scan
         continue-on-error: true
         run: |
-          & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File "$PWD\dist" -DisableRemediation
+          $out = & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File "$PWD\dist" -DisableRemediation 2>&1 | Out-String
+          "::notice title=Defender::exit $LASTEXITCODE $($out -replace '\r?\n', ' ')"
           if ($LASTEXITCODE -eq 2) { throw "Defender flagged a file in dist" }
 
       - name: Install
         run: |
-          # Piping the output makes PowerShell wait for the windowless program.
-          & .\dist\SSDWriteWatcher-Setup-x64.exe install | Out-Host
-          if ($LASTEXITCODE -ne 0) { throw "install exited with $LASTEXITCODE" }
+          $p = Start-Process msiexec.exe -ArgumentList '/i', $env:MSI, '/qn', '/l*v', 'install.log' -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            "::error title=Install::msiexec exit $($p.ExitCode): $((Select-String -Path install.log -Pattern 'error|failed|return value 3' | Select-Object -First 8 | ForEach-Object Line) -join ' | ')"
+            throw "install failed"
+          }
 
       - name: Check install
         run: |
           $ErrorActionPreference = 'Stop'
           $gui = "$env:LOCALAPPDATA\SSDWriteWatcher\ssdwatchw.exe"
-          if ((Get-FileHash $gui).Hash -ne (Get-FileHash .\dist\SSDWriteWatcher-Setup-x64.exe).Hash) { throw "installed file differs from the setup" }
+          if (-not (Test-Path $gui)) { throw "ssdwatchw.exe not installed" }
           $run = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' SSDWriteWatcher
           if ($run -ne "`"$gui`" run") { throw "unexpected sign-in entry: $run" }
-          Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SSDWriteWatcher' | Format-List DisplayName, DisplayVersion, UninstallString, EstimatedSize
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $products = @($installer.RelatedProducts($env:UPGRADE_CODE))
+          if ($products.Count -ne 1) { throw "expected one installed product, found $($products.Count)" }
+          $version = $installer.ProductInfo($products[0], 'VersionString')
           $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\SSD Write Watcher"
           $shell = New-Object -ComObject WScript.Shell
-          foreach ($name in 'What is writing to disk', 'Settings', 'Warning history') {
+          $links = foreach ($name in 'What is writing to disk', 'Settings', 'Warning history') {
             if (-not (Test-Path "$menu\$name.lnk")) { throw "missing shortcut: $name" }
             $lnk = $shell.CreateShortcut("$menu\$name.lnk")
-            "{0}: {1} {2}" -f $name, $lnk.TargetPath, $lnk.Arguments
+            "$name -> $($lnk.TargetPath) $($lnk.Arguments)"
           }
-          if (-not (Test-Path "$env:APPDATA\SSDWriteWatcher\config.json")) { throw "config.json not created" }
           Start-Sleep -Seconds 5
           $proc = Get-Process ssdwatchw -ErrorAction SilentlyContinue | Where-Object Path -eq $gui
           if (-not $proc) { throw "watcher is not running" }
-          "watcher running, pid $($proc.Id)"
+          if (-not (Test-Path "$env:APPDATA\SSDWriteWatcher\config.json")) { throw "watcher did not create config.json" }
+          "::notice title=Installed::$version, watcher pid $($proc.Id); $($links -join '; ')"
+
+      - name: Reinstall over itself
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', $env:MSI, '/qn', '/l*v', 'reinstall.log' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "reinstall: msiexec exit $($p.ExitCode)" }
+          $products = @((New-Object -ComObject WindowsInstaller.Installer).RelatedProducts($env:UPGRADE_CODE))
+          if ($products.Count -ne 1) { throw "expected one installed product after reinstall, found $($products.Count)" }
+          Start-Sleep -Seconds 5
+          if (@(Get-Process ssdwatchw -ErrorAction SilentlyContinue).Count -ne 1) { throw "expected one running watcher after reinstall" }
 
       - name: Uninstall
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: |
-          $ErrorActionPreference = 'Stop'
-          & .\dist\ssdwatch-cli-x64.exe uninstall
-          if ($LASTEXITCODE -ne 0) { throw "uninstall exited with $LASTEXITCODE" }
+          $p = Start-Process msiexec.exe -ArgumentList '/x', $env:MSI, '/qn', '/l*v', 'uninstall.log' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstall: msiexec exit $($p.ExitCode)" }
           Start-Sleep -Seconds 2
           if (Get-Process ssdwatchw -ErrorAction SilentlyContinue) { throw "watcher still running" }
+          if (Test-Path "$env:LOCALAPPDATA\SSDWriteWatcher\ssdwatchw.exe") { throw "program left behind" }
           if (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name SSDWriteWatcher -ErrorAction SilentlyContinue) { throw "sign-in entry left behind" }
-          if (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SSDWriteWatcher') { throw "Settings > Apps entry left behind" }
           if (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\SSD Write Watcher") { throw "Start menu folder left behind" }
-          "uninstalled cleanly"
+          if (@((New-Object -ComObject WindowsInstaller.Installer).RelatedProducts($env:UPGRADE_CODE)).Count -ne 0) { throw "still registered with Windows Installer" }
+          "::notice title=Uninstalled::cleanly"
+
+      - name: Report failure
+        if: failure()
+        run: |
+          foreach ($log in 'install.log', 'reinstall.log', 'uninstall.log') {
+            if (Test-Path $log) {
+              $lines = Select-String -Path $log -Pattern 'return value 3|error \d+|failed' | Select-Object -First 6 | ForEach-Object Line
+              "::warning title=$log::$($lines -join ' | ')"
+            }
+          }

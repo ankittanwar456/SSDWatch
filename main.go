@@ -7,7 +7,7 @@ import (
 	"os"
 )
 
-const version = "1.0.2"
+const version = "1.0.3"
 
 const usage = `ssdwatch %s — warns you when an app writes a dangerous amount of data to your SSD.
 

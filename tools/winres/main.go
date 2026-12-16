@@ -38,6 +38,7 @@ func main() {
 	out := flag.String("o", "", "output .syso path")
 	file := flag.String("file", "ssdwatchw.exe", "the executable's file name")
 	desc := flag.String("desc", "SSD Write Watcher", "file description")
+	ico := flag.String("ico", "", "also write the icon as an .ico file, for the installer")
 	flag.Parse()
 	if *ver == "" || *out == "" {
 		log.Fatal("need -version and -o")
@@ -72,12 +73,39 @@ func main() {
 		}{1, 32, uint32(len(data)), id})
 	}
 	res[rtGroupIcon] = []resource{{1, group.Bytes()}}
+	if *ico != "" {
+		if err := os.WriteFile(*ico, icoFile(sizes, res[rtIcon]), 0o644); err != nil {
+			log.Fatal(err)
+		}
+	}
 	res[rtVersion] = []resource{{1, versionInfo(*ver, *file, *desc)}}
 	res[rtManifest] = []resource{{1, []byte(manifest)}}
 
 	if err := os.WriteFile(*out, coff(machine, relocType, res), 0o644); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// icoFile is the .ico form of the icon: the same directory as the resource's
+// group, but each entry gives its image's file offset instead of a resource ID.
+func icoFile(sizes []int, images []resource) []byte {
+	var b bytes.Buffer
+	binary.Write(&b, binary.LittleEndian, [3]uint16{0, 1, uint16(len(images))})
+	offset := 6 + 16*len(images)
+	for i, img := range images {
+		dim := uint8(sizes[i])
+		if sizes[i] >= 256 {
+			dim = 0
+		}
+		b.Write([]byte{dim, dim, 0, 0})
+		binary.Write(&b, binary.LittleEndian, [2]uint16{1, 32})
+		binary.Write(&b, binary.LittleEndian, [2]uint32{uint32(len(img.data)), uint32(offset)})
+		offset += len(img.data)
+	}
+	for _, img := range images {
+		b.Write(img.data)
+	}
+	return b.Bytes()
 }
 
 type resource struct {
