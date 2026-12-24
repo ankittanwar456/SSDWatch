@@ -38,11 +38,11 @@ func (f *fakeSource) identify(pid int32, _ uint64) (procIdentity, bool) {
 func (f *fakeSource) set(pid int32, start, written uint64) {
 	for i := range f.procs {
 		if f.procs[i].PID == pid {
-			f.procs[i] = procCounter{pid, start, written}
+			f.procs[i].Start, f.procs[i].Written = start, written
 			return
 		}
 	}
-	f.procs = append(f.procs, procCounter{pid, start, written})
+	f.procs = append(f.procs, procCounter{PID: pid, Start: start, Written: written})
 }
 
 func (f *fakeSource) remove(pid int32) {

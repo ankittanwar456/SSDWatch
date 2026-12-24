@@ -11,6 +11,7 @@ type procCounter struct {
 	PID     int32
 	Start   uint64 // OS-specific start stamp; with PID it identifies one process
 	Written uint64 // bytes written since the process started
+	Memory  uint64 // bytes in use, swapped-out memory included; 0 where not read
 }
 
 type diskCounter struct {
@@ -22,6 +23,7 @@ type diskCounter struct {
 type procIdentity struct {
 	Key     string // what decides group membership
 	Group   string // display name
+	Label   string // clearer name for memory lists; empty means Group
 	Path    string
 	Cmdline string
 }
@@ -38,6 +40,7 @@ type source interface {
 type procState struct {
 	start    uint64
 	written  uint64
+	memory   uint64
 	seen     uint32
 	group    *groupState
 	identity procIdentity
@@ -51,6 +54,9 @@ type groupState struct {
 	hour        window
 	day         window
 	lastBytes   uint64
+	memory      uint64       // in use at the latest sample
+	biggest     *procState   // the process using most of it
+	swapping    *memoryPeaks // nil until the app is big while the OS swaps
 	live        int
 	snoozeUntil time.Time
 	mutedUntil  time.Time
@@ -59,6 +65,21 @@ type groupState struct {
 	actedDay    uint64    // day-window bucket value at actedAt
 	prompting   bool
 }
+
+// memoryPeaks holds the most memory an app used while the OS was swapping. Its
+// buckets match swapState's, so a peak lasts as long as the swap it explains.
+type memoryPeaks struct {
+	hour, day window
+	identity  procIdentity
+}
+
+const (
+	// Smaller processes aren't worth identifying for their memory alone.
+	minIdentifyMemory = 64 << 20
+	minSwappingMemory = 200 << 20
+	// Below this share of the writes, swap isn't what the warning is about.
+	swapHeavyShare = 0.25
+)
 
 type diskState struct {
 	written uint64
@@ -134,11 +155,13 @@ func (m *monitor) sample(now time.Time) error {
 	m.last = now
 
 	for _, g := range m.groups {
-		g.lastBytes = 0
+		g.lastBytes, g.memory, g.biggest = 0, 0, nil
 	}
 	procErr := m.sampleProcesses(nowUnix)
 	m.sampleDisks(nowUnix)
-	m.sampleSwap(nowUnix)
+	if m.sampleSwap(nowUnix) {
+		m.recordSwappingMemory(nowUnix)
+	}
 	// Priming means "a baseline of every process exists"; a failed snapshot
 	// gives none, and the next one must not count lifetime history as new.
 	if procErr == nil {
@@ -177,14 +200,22 @@ func (m *monitor) sampleProcesses(nowUnix int64) error {
 		}
 		st.written = p.Written
 		st.seen = m.gen
+		st.memory = p.Memory
+		if st.group == nil && (delta > 0 || p.Memory >= minIdentifyMemory) {
+			m.attachGroup(p, st)
+		}
+		g := st.group
+		if g == nil {
+			continue
+		}
+		g.memory += p.Memory
+		if g.biggest == nil || p.Memory > g.biggest.memory {
+			g.biggest = st
+		}
 		if delta == 0 {
 			continue
 		}
-		if st.group == nil {
-			m.attachGroup(p, st)
-		}
 		st.recent.add(nowUnix, delta)
-		g := st.group
 		g.hour.add(nowUnix, delta)
 		g.day.add(nowUnix, delta)
 		g.lastBytes += delta
@@ -224,16 +255,37 @@ func (m *monitor) dropProc(pid int32, st *procState) {
 	delete(m.procs, pid)
 }
 
-func (m *monitor) sampleSwap(nowUnix int64) {
+// recordSwappingMemory notes who is using the memory while the OS swaps. The
+// OS doesn't say whose memory it moved out, so this is the closest evidence.
+func (m *monitor) recordSwappingMemory(nowUnix int64) {
+	for _, g := range m.groups {
+		if g.memory < minSwappingMemory {
+			continue
+		}
+		if g.swapping == nil {
+			g.swapping = &memoryPeaks{hour: newWindow(60, 60), day: newWindow(24, 3600)}
+		}
+		if g.memory >= g.swapping.day.peak(nowUnix) {
+			g.swapping.identity = g.biggest.identity
+		}
+		g.swapping.hour.raise(nowUnix, g.memory)
+		g.swapping.day.raise(nowUnix, g.memory)
+	}
+}
+
+// sampleSwap reports whether the OS wrote to its swap since the last sample.
+func (m *monitor) sampleSwap(nowUnix int64) bool {
 	written, ok := m.src.swapWritten()
 	if !ok {
-		return
+		return false
 	}
-	if m.swap.known && written > m.swap.written {
+	swapped := m.swap.known && written > m.swap.written
+	if swapped {
 		m.swap.hour.add(nowUnix, written-m.swap.written)
 		m.swap.day.add(nowUnix, written-m.swap.written)
 	}
 	m.swap.written, m.swap.known = written, true
+	return swapped
 }
 
 func (m *monitor) sampleDisks(nowUnix int64) {
@@ -310,6 +362,12 @@ type groupTotal struct {
 	Bytes uint64
 }
 
+type memoryUse struct {
+	Name   string
+	Detail string
+	Bytes  uint64 // the peak, which it may have released since
+}
+
 type alert struct {
 	Kind        alertKind
 	GroupKey    string
@@ -321,6 +379,8 @@ type alert struct {
 	Targets     []target
 	Top         []groupTotal
 	Disks       []groupTotal // where a disk alert's writes went
+	Swap        uint64       // part of a disk alert's writes that was memory swap
+	Memory      []memoryUse  // who used the most memory meanwhile, if swap is a big part
 	AutoQuit    bool
 	Test        bool // from `ssdwatch test-alert`
 }
@@ -411,9 +471,48 @@ func (m *monitor) evaluateDisk(now time.Time) *alert {
 		a.Top = append(a.Top, groupTotal{Name: swapGroupName, Bytes: swap})
 		sort.SliceStable(a.Top, func(i, j int) bool { return a.Top[i].Bytes > a.Top[j].Bytes })
 		a.Top = a.Top[:min(len(a.Top), 5)]
+		a.Swap = swap
+		if float64(swap) >= swapHeavyShare*float64(a.Bytes) {
+			a.Memory = m.swappingMemory(nowUnix, hourly, 5)
+		}
 	}
 	a.Disks = m.diskShares(nowUnix, hourly)
 	return a
+}
+
+func (m *monitor) swappingMemory(nowUnix int64, hourly bool, n int) []memoryUse {
+	var uses []memoryUse
+	for _, g := range m.groups {
+		if g.swapping == nil {
+			continue
+		}
+		peak := g.swapping.day.peak(nowUnix)
+		if hourly {
+			peak = g.swapping.hour.peak(nowUnix)
+		}
+		if peak == 0 {
+			continue
+		}
+		id := g.swapping.identity
+		name, detail := id.Label, id.Cmdline
+		if name == "" {
+			name = g.name
+		}
+		if detail == "" {
+			detail = id.Path
+		}
+		if g.live == 0 {
+			name += " (has quit)"
+		}
+		uses = append(uses, memoryUse{Name: name, Detail: detail, Bytes: peak})
+	}
+	sort.Slice(uses, func(i, j int) bool {
+		if uses[i].Bytes != uses[j].Bytes {
+			return uses[i].Bytes > uses[j].Bytes
+		}
+		return uses[i].Name < uses[j].Name
+	})
+	return uses[:min(len(uses), n)]
 }
 
 func (m *monitor) swapTotal(nowUnix int64, hourly bool) uint64 {
@@ -509,7 +608,10 @@ func (m *monitor) topGroups(nowUnix int64, hourly bool, n int) []groupTotal {
 func (m *monitor) prune(now time.Time) {
 	nowUnix := now.Unix()
 	for name, g := range m.groups {
-		if g.live == 0 && !g.prompting && !now.Before(g.snoozeUntil) && !now.Before(g.mutedUntil) && g.day.total(nowUnix) == 0 {
+		if g.swapping != nil && g.swapping.day.peak(nowUnix) == 0 {
+			g.swapping = nil
+		}
+		if g.live == 0 && g.swapping == nil && !g.prompting && !now.Before(g.snoozeUntil) && !now.Before(g.mutedUntil) && g.day.total(nowUnix) == 0 {
 			delete(m.groups, name)
 		}
 	}
@@ -580,9 +682,21 @@ func (a alert) title() string {
 
 func (a alert) summary() string {
 	if a.Kind == alertDisk {
-		return fmt.Sprintf("%s written to disk in %s%s.", formatBytes(a.Bytes), a.WindowLabel, diskSplit(a.Disks))
+		return fmt.Sprintf("%s written to disk in %s%s.", formatBytes(a.Bytes), a.WindowLabel, diskSplit(a.Disks)) + a.swapSummary()
 	}
 	return fmt.Sprintf("%s wrote %s in %s.", a.Group, formatBytes(a.Bytes), a.WindowLabel)
+}
+
+// swapSummary is the memory side of a swap-heavy warning, for its history.
+func (a alert) swapSummary() string {
+	if len(a.Memory) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	for _, u := range a.Memory[:min(len(a.Memory), 3)] {
+		parts = append(parts, u.Name+" "+formatMemory(u.Bytes))
+	}
+	return fmt.Sprintf(" %s of it was memory swap; most memory used meanwhile: %s.", formatBytes(a.Swap), strings.Join(parts, ", "))
 }
 
 // diskSplit is the per-disk breakdown for the warning history.
@@ -644,6 +758,12 @@ func (a alert) message() string {
 			fmt.Fprintf(&b, "\nApps writing the most (%s):\n", a.WindowLabel)
 			for _, t := range a.Top {
 				fmt.Fprintf(&b, "• %s: %s\n", t.Name, formatBytes(t.Bytes))
+			}
+		}
+		if len(a.Memory) > 0 {
+			fmt.Fprintf(&b, "\nMost memory used while the Mac was swapping (%s, peak, likely causes):\n", a.WindowLabel)
+			for _, u := range a.Memory {
+				fmt.Fprintf(&b, "• %s: %s\n", u.Name, formatMemory(u.Bytes))
 			}
 		}
 		b.WriteString("\nIf these don't add up, the writer is a system process or one this tool can't see. Run `ssdwatch top --sort total` to look closer.\n")

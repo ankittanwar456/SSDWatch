@@ -29,6 +29,10 @@ that start and exit between two samples. Its warning shows which disk took the w
 (for example "Internal SSD · APPLE SSD AP1024Z" or "External SSD · Samsung PSSD T7") and,
 on macOS, how much of it was memory swap.
 
+When swap is at least a quarter of those writes, the macOS warning also lists the apps
+that used the most memory while the Mac was swapping, including ones that have since
+quit. Treat them as likely causes: macOS doesn't record whose memory it moved to disk.
+
 On macOS the warning is its own window that stays above other windows until you
 answer. It also shows how long a typical SSD would last at the current pace. Close it with its close button, Esc or ⌘W (the same as Remind Me Later), or
 use "Open Activity Monitor" to look closer. Unanswered, it closes itself after 30

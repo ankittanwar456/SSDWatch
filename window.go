@@ -1,5 +1,7 @@
 package main
 
+import "slices"
+
 // window is a sliding time window made of fixed-width buckets. It keeps a
 // running sum so reading the total is O(1) and costs no allocation.
 type window struct {
@@ -36,6 +38,25 @@ func (w *window) add(nowUnix int64, bytes uint64) {
 	w.advance(nowUnix)
 	w.buckets[w.head%int64(len(w.buckets))] += bytes
 	w.sum += bytes
+}
+
+// raise turns the newest bucket into a high-water mark; read such a window
+// with peak, not total.
+func (w *window) raise(nowUnix int64, value uint64) {
+	w.advance(nowUnix)
+	slot := w.head % int64(len(w.buckets))
+	if value > w.buckets[slot] {
+		w.sum += value - w.buckets[slot]
+		w.buckets[slot] = value
+	}
+}
+
+func (w *window) peak(nowUnix int64) uint64 {
+	if len(w.buckets) == 0 {
+		return 0
+	}
+	w.advance(nowUnix)
+	return slices.Max(w.buckets)
 }
 
 func (w *window) total(nowUnix int64) uint64 {

@@ -420,3 +420,40 @@ func isProcessLocalPath(p string) bool {
 func processScopedKey(key string, pid int32, start uint64) string {
 	return fmt.Sprintf("%s\x00pid %d@%d", key, pid, start)
 }
+
+var genericScripts = newSet("index", "main", "cli", "app", "server", "start", "run", "bin", "__main__", "entry")
+
+var genericFolders = newSet("dist", "build", "lib", "src", "bin", "out", "cli", "app", "server", "node_modules", ".bin")
+
+// programLabel names a program for people where its file name says little.
+// Groups keep their own name, because ignore lists match on it.
+func programLabel(path string, args []string, group string) string {
+	if strings.HasPrefix(baseName(path), "qemu-system-") && strings.Contains(path, "/emulator/") {
+		return "Android Emulator"
+	}
+	for _, arg := range args {
+		if arg == "org.gradle.launcher.daemon.bootstrap.GradleDaemon" {
+			return "Gradle (builds)"
+		}
+	}
+	exe := baseName(path)
+	spec := interpreterSpecs[normalizeInterpreter(exe)]
+	if spec == nil || len(args) < 2 || owningBundleEnd(path) > 0 {
+		return group
+	}
+	target, _, certain := spec.program(args)
+	if !certain || !strings.HasPrefix(target, "/") {
+		return group
+	}
+	parts := strings.Split(strings.Trim(target, "/"), "/")
+	script, _, _ := strings.Cut(parts[len(parts)-1], ".")
+	if !genericScripts[script] {
+		return group
+	}
+	for i := len(parts) - 2; i >= 0; i-- {
+		if !genericFolders[parts[i]] {
+			return parts[i] + " (" + exe + ")"
+		}
+	}
+	return group
+}

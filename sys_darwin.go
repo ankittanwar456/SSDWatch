@@ -29,7 +29,7 @@ static int ssd_list_pids(int *buf, int cap) {
 }
 
 // One cgo call per sample: keeps only readable processes, compacting in place.
-static int ssd_sample(int *pids, int n, uint64_t *written, uint64_t *start) {
+static int ssd_sample(int *pids, int n, uint64_t *written, uint64_t *start, uint64_t *memory) {
 	int out = 0;
 	for (int i = 0; i < n; i++) {
 		struct rusage_info_v2 ri;
@@ -38,6 +38,7 @@ static int ssd_sample(int *pids, int n, uint64_t *written, uint64_t *start) {
 		pids[out] = pids[i];
 		written[out] = ri.ri_diskio_byteswritten;
 		start[out] = ri.ri_proc_start_abstime;
+		memory[out] = ri.ri_phys_footprint;
 		out++;
 	}
 	return out;
@@ -175,6 +176,7 @@ type sysSource struct {
 	pids    []int32
 	written []uint64
 	start   []uint64
+	memory  []uint64
 	disk    []C.ssd_disk
 	names   map[uint64]diskName
 	diskGen uint32
@@ -187,6 +189,7 @@ func newSource() (*sysSource, error) {
 		pids:    make([]int32, 2048),
 		written: make([]uint64, 2048),
 		start:   make([]uint64, 2048),
+		memory:  make([]uint64, 2048),
 		disk:    make([]C.ssd_disk, 32),
 		names:   make(map[uint64]diskName, 4),
 		pathBuf: make([]byte, C.PROC_PIDPATHINFO_MAXSIZE),
@@ -209,6 +212,7 @@ func (s *sysSource) processes(dst []procCounter) ([]procCounter, error) {
 		s.pids = make([]int32, size)
 		s.written = make([]uint64, size)
 		s.start = make([]uint64, size)
+		s.memory = make([]uint64, size)
 	}
 	if n == 0 {
 		return dst, nil
@@ -216,9 +220,10 @@ func (s *sysSource) processes(dst []procCounter) ([]procCounter, error) {
 	got := int(C.ssd_sample(
 		(*C.int)(unsafe.Pointer(&s.pids[0])), C.int(n),
 		(*C.uint64_t)(unsafe.Pointer(&s.written[0])),
-		(*C.uint64_t)(unsafe.Pointer(&s.start[0]))))
+		(*C.uint64_t)(unsafe.Pointer(&s.start[0])),
+		(*C.uint64_t)(unsafe.Pointer(&s.memory[0]))))
 	for i := 0; i < got; i++ {
-		dst = append(dst, procCounter{PID: s.pids[i], Start: s.start[i], Written: s.written[i]})
+		dst = append(dst, procCounter{PID: s.pids[i], Start: s.start[i], Written: s.written[i], Memory: s.memory[i]})
 	}
 	return dst, nil
 }
@@ -304,7 +309,7 @@ func (s *sysSource) identify(pid int32, start uint64) (procIdentity, bool) {
 	if perProcess {
 		key = processScopedKey(key, pid, start)
 	}
-	id.Key, id.Group = key, name
+	id.Key, id.Group, id.Label = key, name, programLabel(path, args, name)
 	if len(args) > 0 {
 		id.Cmdline = truncate(strings.Join(strings.Fields(strings.Join(args, " ")), " "), 300)
 	}

@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 )
 
-const version = "1.0.5"
+const version = "1.0.6"
 
 const usage = `ssdwatch %s — warns you when an app writes a dangerous amount of data to your SSD.
 
@@ -146,6 +147,15 @@ func testAlert(disk bool) error {
 			Test:        true,
 			Top:         []groupTotal{{"ExampleApp", gb(38.4)}, {"Backup Agent", gb(9.1)}, {"Browser", gb(2.2)}},
 			Disks:       []groupTotal{{"Internal SSD · Example SSD 1TB", gb(52.7)}, {"External SSD · Example Portable SSD", gb(8.5)}},
+		}
+		if runtime.GOOS == "darwin" {
+			a.Swap = gb(38.4)
+			a.Top[0].Name = swapGroupName
+			a.Memory = []memoryUse{
+				{Name: "Example Emulator (has quit)", Detail: "/opt/example/emulator -avd Phone", Bytes: 5800 << 20},
+				{Name: "ExampleApp", Detail: "/Applications/ExampleApp.app/Contents/MacOS/ExampleApp", Bytes: 2300 << 20},
+				{Name: "Browser", Detail: "/Applications/Browser.app/Contents/MacOS/Browser", Bytes: 900 << 20},
+			}
 		}
 	}
 	// A test never terminates anything, so offering Quit is safe here.

@@ -72,11 +72,20 @@ func newAlertView(a alert, canQuit bool) alertView {
 		v.Facts = append(v.Facts, alertFact{"pause.circle", "It is not writing at this moment."})
 	}
 
+	if a.Swap > 0 && len(a.Memory) > 0 {
+		v.Facts = append(v.Facts, alertFact{"memorychip",
+			fmt.Sprintf("About %s of this was memory swap: the Mac ran low on memory and moved some of it to the SSD.", formatBytes(a.Swap))})
+	}
+
 	period := strings.TrimPrefix(a.WindowLabel, "the ")
 	if a.Kind == alertDisk {
 		v.Headline = diskHeadline(a.Disks)
 		if len(a.Disks) > 0 {
 			v.Lists = append(v.Lists, alertList{Title: "Where the writes went · " + period, Rows: groupRows(a.Disks)})
+		}
+		if len(a.Memory) > 0 {
+			v.Lists = append(v.Lists, alertList{Title: "Most memory used while swapping · " + period, Rows: memoryRows(a.Memory),
+				Note: "Likely causes, each at its peak: macOS doesn't record whose memory it moved. Quitting one that still uses a lot frees memory."})
 		}
 		apps := alertList{Title: "Apps writing the most · " + period, Rows: groupRows(a.Top), Processes: true}
 		if len(apps.Rows) == 0 {
@@ -163,6 +172,18 @@ func targetRows(targets []target) []alertRow {
 		}
 		detail = strings.TrimSpace(fmt.Sprintf("pid %d  %s", t.PID, truncate(detail, 300)))
 		rows = append(rows, alertRow{Name: t.Name, Detail: detail, Amount: formatBytes(t.Bytes), Fraction: share(t.Bytes, top)})
+	}
+	return rows
+}
+
+func memoryRows(uses []memoryUse) []alertRow {
+	var top uint64
+	for _, u := range uses {
+		top = max(top, u.Bytes)
+	}
+	var rows []alertRow
+	for _, u := range uses[:min(len(uses), maxAlertRows)] {
+		rows = append(rows, alertRow{Name: u.Name, Detail: truncate(u.Detail, 300), Amount: formatMemory(u.Bytes), Fraction: share(u.Bytes, top)})
 	}
 	return rows
 }

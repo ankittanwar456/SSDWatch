@@ -22,6 +22,14 @@ func formatBytes(b uint64) string {
 	return fmt.Sprintf("%.1f %s", value, suffixes[i])
 }
 
+// formatMemory uses binary units so the numbers match Activity Monitor.
+func formatMemory(b uint64) string {
+	if b < 1<<30 {
+		return fmt.Sprintf("%d MB", b>>20)
+	}
+	return fmt.Sprintf("%.1f GB", float64(b)/(1<<30))
+}
+
 func formatRate(bytesPerSecond float64) string {
 	if bytesPerSecond < 0 {
 		bytesPerSecond = 0
