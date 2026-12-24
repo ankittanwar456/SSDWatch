@@ -159,6 +159,7 @@ type sysSource struct {
 	cmdBuf      []uint64
 	diskKinds   map[string]diskKindEntry
 	diskGen     uint32
+	descBuf     [128]uint64
 }
 
 type diskKind int
@@ -170,8 +171,12 @@ const (
 )
 
 type diskKindEntry struct {
-	kind diskKind
-	seen uint32
+	kind  diskKind
+	label string
+	id    string // instance plus drive identity: PDH reuses instance names for other drives
+	drive driveIdentity
+	last  uint64
+	seen  uint32
 }
 
 func newSource() (*sysSource, error) {
@@ -457,6 +462,9 @@ func sameProcess(h syscall.Handle, start uint64) bool {
 	return uint64(creation.HighDateTime)<<32|uint64(creation.LowDateTime) == start
 }
 
+// swapWritten is not read on Windows: paging writes show in the disk totals only.
+func (s *sysSource) swapWritten() (uint64, bool) { return 0, false }
+
 func (s *sysSource) disks(dst []diskCounter, includeExternal bool) ([]diskCounter, error) {
 	if s.pdhErr != nil {
 		return dst, s.pdhErr
@@ -483,11 +491,12 @@ func (s *sysSource) disks(dst []diskCounter, includeExternal bool) ([]diskCounte
 		if name == "" || name == "_Total" || item.RawValue.FirstValue < 0 {
 			continue
 		}
-		kind := s.diskKind(name)
-		if kind == diskVirtual || (kind == diskExternal && !includeExternal) {
+		written := uint64(item.RawValue.FirstValue)
+		e := s.diskKind(name, written)
+		if e.kind == diskVirtual || (e.kind == diskExternal && !includeExternal) {
 			continue
 		}
-		dst = append(dst, diskCounter{ID: name, Written: uint64(item.RawValue.FirstValue)})
+		dst = append(dst, diskCounter{ID: e.id, Written: written, Name: e.label})
 	}
 	for name, e := range s.diskKinds {
 		if e.seen != s.diskGen {
@@ -522,17 +531,26 @@ func (s *sysSource) rawCounterArray() ([]uint64, uint32, error) {
 	return nil, 0, errors.New("PdhGetRawCounterArray: disks kept changing")
 }
 
-func (s *sysSource) diskKind(instance string) diskKind {
+// diskKind asks again when the counter goes backwards or the drive's
+// identity changed: PDH can give a drive swapped in between polls the same instance.
+func (s *sysSource) diskKind(instance string, written uint64) diskKindEntry {
 	e, ok := s.diskKinds[instance]
-	if !ok {
-		e.kind = diskInternal
-		if num, ok := diskNumber(instance); ok {
-			e.kind = physicalDriveKind(num)
+	num, numbered := diskNumber(instance)
+	if !ok || written < e.last || (numbered && !s.sameDrive(num, e.drive)) {
+		e = diskKindEntry{kind: diskInternal}
+		if numbered {
+			e.kind, e.drive = physicalDriveKind(num)
+		}
+		e.id = instance + "|" + e.drive.key()
+		e.label = diskLabel(e.kind == diskExternal, "disk", e.drive.model)
+		if letters := strings.TrimLeft(instance, "0123456789 "); letters != "" {
+			e.label += " (" + letters + ")"
 		}
 	}
+	e.last = written
 	e.seen = s.diskGen
 	s.diskKinds[instance] = e
-	return e.kind
+	return e
 }
 
 // diskNumber reads N from PDH instance names like "0 C:" or "1".
@@ -548,45 +566,59 @@ func diskNumber(instance string) (int, bool) {
 	return n, digits > 0
 }
 
-const (
-	ioctlStorageQueryProperty = 0x2D1400
-	busType1394               = 0x4
-	busTypeUSB                = 0x7
-	busTypeSD                 = 0xC
-	busTypeMMC                = 0xD
-	busTypeVirtual            = 0xE
-	busTypeFileBackedVirtual  = 0xF
-)
+const ioctlStorageQueryProperty = 0x2D1400
 
-// physicalDriveKind asks the storage stack for the bus type; opening with no
+// storageDescriptor asks the storage stack about a drive; opening with no
 // access rights needs no administrator privileges.
-func physicalDriveKind(num int) diskKind {
+func storageDescriptor(num int, out *[128]uint64) ([]byte, bool) {
 	path, _ := syscall.UTF16PtrFromString(fmt.Sprintf(`\\.\PhysicalDrive%d`, num))
 	h, err := syscall.CreateFile(path, 0, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE, nil, syscall.OPEN_EXISTING, 0, 0)
 	if err != nil {
-		return diskInternal
+		return nil, false
 	}
 	defer syscall.CloseHandle(h)
 	var query [3]uint32 // StorageDeviceProperty, PropertyStandardQuery, AdditionalParameters
-	var out [128]uint64
 	var returned uint32
 	err = syscall.DeviceIoControl(h, ioctlStorageQueryProperty, (*byte)(unsafe.Pointer(&query[0])), uint32(unsafe.Sizeof(query)),
-		(*byte)(unsafe.Pointer(&out[0])), uint32(unsafe.Sizeof(out)), &returned, nil)
+		(*byte)(unsafe.Pointer(&out[0])), uint32(unsafe.Sizeof(*out)), &returned, nil)
 	if err != nil || returned < 32 {
-		return diskInternal
+		return nil, false
 	}
-	desc := unsafe.Slice((*byte)(unsafe.Pointer(&out[0])), returned)
+	return unsafe.Slice((*byte)(unsafe.Pointer(&out[0])), returned), true
+}
+
+func physicalDriveKind(num int) (diskKind, driveIdentity) {
+	var out [128]uint64
+	desc, ok := storageDescriptor(num, &out)
+	if !ok {
+		return diskInternal, driveIdentity{}
+	}
+	id := driveIdentity{
+		model:  string(descriptorField(desc, 16)),
+		serial: string(descriptorField(desc, 24)),
+		bus:    binary.LittleEndian.Uint32(desc[28:32]),
+	}
 	removable := desc[10] != 0
-	switch binary.LittleEndian.Uint32(desc[28:32]) {
+	switch id.bus {
 	case busTypeVirtual, busTypeFileBackedVirtual:
-		return diskVirtual
+		return diskVirtual, id
 	case busType1394, busTypeUSB, busTypeSD, busTypeMMC:
-		return diskExternal
+		return diskExternal, id
 	}
 	if removable || removableDevice(num) {
-		return diskExternal
+		return diskExternal, id
 	}
-	return diskInternal
+	return diskInternal, id
+}
+
+// sameDrive checks the drive's identity cheaply on every poll: a drive swapped
+// in under the same instance between polls is otherwise indistinguishable.
+func (s *sysSource) sameDrive(num int, id driveIdentity) bool {
+	desc, ok := storageDescriptor(num, &s.descBuf)
+	if !ok {
+		return true
+	}
+	return id.matches(desc)
 }
 
 type guid struct {
@@ -747,7 +779,8 @@ func messageBox(title, text string, flags uintptr) int {
 	return int(rc)
 }
 
-func prompt(title, _ string, message string, canQuit bool) choice {
+func prompt(a alert, canQuit bool) choice {
+	title, message := a.title(), a.message()
 	if canQuit {
 		text := message + "\nYes: quit these processes now\nNo: remind me later\nCancel: mute this app for 24 hours"
 		switch messageBox(title, text, mbYesNoCancel|mbIconWarning|mbDefButton2) {
@@ -768,6 +801,10 @@ func prompt(title, _ string, message string, canQuit bool) choice {
 		return choiceMute
 	}
 	return choiceDismissed
+}
+
+func runAlertWindow() error {
+	return errors.New("alert-window is only used on macOS")
 }
 
 func notify(title, message string) {

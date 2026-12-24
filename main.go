@@ -7,7 +7,7 @@ import (
 	"os"
 )
 
-const version = "1.0.4"
+const version = "1.0.5"
 
 const usage = `ssdwatch %s — warns you when an app writes a dangerous amount of data to your SSD.
 
@@ -18,7 +18,7 @@ Usage:
        --sort total            rank by bytes written since each process started
        --once                  print one table and exit
   ssdwatch run [--dry-run]    run the watcher in the foreground
-  ssdwatch test-alert         show a sample warning dialog
+  ssdwatch test-alert [disk]  show a sample warning (for an app, or for all disks)
   ssdwatch config             print the config and log file locations
   ssdwatch version
 `
@@ -64,7 +64,9 @@ func dispatch(cmd string, args []string) error {
 	case "uninstall":
 		return uninstallAgent()
 	case "test-alert":
-		return testAlert()
+		return testAlert(len(args) > 0 && args[0] == "disk")
+	case "alert-window":
+		return runAlertWindow()
 	case "config":
 		path, err := defaultConfigPath()
 		if err != nil {
@@ -114,12 +116,12 @@ func printDisks() error {
 		return err
 	}
 	for _, d := range disks {
-		fmt.Printf("%-24s %s written since attached\n", d.ID, formatBytes(d.Written))
+		fmt.Printf("%-40s %s written since attached\n", d.Name, formatBytes(d.Written))
 	}
 	return nil
 }
 
-func testAlert() error {
+func testAlert(disk bool) error {
 	a := alert{
 		Kind:        alertApp,
 		Group:       "ExampleApp",
@@ -127,11 +129,27 @@ func testAlert() error {
 		Bytes:       gb(24.6),
 		Limit:       gb(20),
 		Rate:        85e6,
+		Test:        true,
 		Targets: []target{
 			{PID: 4242, Name: "ExampleApp Helper", Path: "/Applications/ExampleApp.app/Contents/MacOS/ExampleApp Helper", Bytes: gb(21.3)},
+			{PID: 4243, Name: "ExampleApp", Path: "/Applications/ExampleApp.app/Contents/MacOS/ExampleApp", Bytes: gb(3.3)},
 		},
 	}
-	c := prompt(a.title()+" (test)", a.summary(), a.message(), false)
+	if disk {
+		a = alert{
+			Kind:        alertDisk,
+			Group:       "All disks",
+			WindowLabel: "the last hour",
+			Bytes:       gb(61.2),
+			Limit:       gb(60),
+			Rate:        19e6,
+			Test:        true,
+			Top:         []groupTotal{{"ExampleApp", gb(38.4)}, {"Backup Agent", gb(9.1)}, {"Browser", gb(2.2)}},
+			Disks:       []groupTotal{{"Internal SSD · Example SSD 1TB", gb(52.7)}, {"External SSD · Example Portable SSD", gb(8.5)}},
+		}
+	}
+	// A test never terminates anything, so offering Quit is safe here.
+	c := prompt(a, !disk)
 	names := map[choice]string{choiceDismissed: "dismissed", choiceRemind: "remind later", choiceMute: "mute 24h", choiceQuit: "quit"}
 	fmt.Println("you chose:", names[c])
 	return nil

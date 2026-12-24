@@ -13,6 +13,10 @@ LDFLAGS="-s -w"
 WIN_LDFLAGS=""
 
 if [ "$(uname)" = Darwin ]; then
+  # Without a target the binary demands the build machine's own macOS version.
+  export MACOSX_DEPLOYMENT_TARGET=13.0
+  export CGO_CFLAGS="-O2 -mmacosx-version-min=13.0 -Werror=unguarded-availability"
+  export CGO_LDFLAGS="-mmacosx-version-min=13.0"
   CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o dist/macos/ssdwatch-arm64 .
   CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CC="clang -arch x86_64" go build -trimpath -ldflags "$LDFLAGS" -o dist/macos/ssdwatch-amd64 .
   lipo -create -output dist/macos/ssdwatch dist/macos/ssdwatch-arm64 dist/macos/ssdwatch-amd64

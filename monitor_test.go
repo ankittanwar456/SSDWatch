@@ -10,6 +10,7 @@ import (
 )
 
 type fakeSource struct {
+	swap     uint64
 	fail     bool
 	procs    []procCounter
 	diskList []diskCounter
@@ -26,6 +27,8 @@ func (f *fakeSource) processes(dst []procCounter) ([]procCounter, error) {
 func (f *fakeSource) disks(dst []diskCounter, _ bool) ([]diskCounter, error) {
 	return append(dst, f.diskList...), nil
 }
+
+func (f *fakeSource) swapWritten() (uint64, bool) { return f.swap, true }
 
 func (f *fakeSource) identify(pid int32, _ uint64) (procIdentity, bool) {
 	id, ok := f.ids[pid]
@@ -74,7 +77,7 @@ var t0 = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 func TestPreexistingWritesAreNotCounted(t *testing.T) {
 	m, src := newTestMonitor()
 	src.set(10, 1, gb(500))
-	src.diskList = []diskCounter{{"d", gb(9000)}}
+	src.diskList = []diskCounter{{ID: "d", Written: gb(9000)}}
 	m.sample(t0)
 	if alerts := m.evaluate(t0); len(alerts) != 0 {
 		t.Fatalf("history before start must not alert, got %+v", alerts)
@@ -205,15 +208,15 @@ func TestDayLimitAndWindowExpiry(t *testing.T) {
 
 func TestDiskAlertAndHotplug(t *testing.T) {
 	m, src := newTestMonitor()
-	src.diskList = []diskCounter{{"a", gb(100)}}
+	src.diskList = []diskCounter{{ID: "a", Written: gb(100)}}
 	m.sample(t0)
-	src.diskList = []diskCounter{{"a", gb(110)}, {"usb", gb(5000)}}
+	src.diskList = []diskCounter{{ID: "a", Written: gb(110)}, {ID: "usb", Written: gb(5000)}}
 	now := t0.Add(10 * time.Second)
 	m.sample(now)
 	if got := m.disk.hour.total(now.Unix()); got != gb(10) {
 		t.Fatalf("hot-plugged disk history must be ignored, got %s", formatBytes(got))
 	}
-	src.diskList = []diskCounter{{"a", gb(140)}, {"usb", gb(5000)}}
+	src.diskList = []diskCounter{{ID: "a", Written: gb(140)}, {ID: "usb", Written: gb(5000)}}
 	now = now.Add(10 * time.Second)
 	m.sample(now)
 	alerts := m.evaluate(now)
@@ -465,10 +468,10 @@ func TestDiskAlertIsIndependentOfKnownApps(t *testing.T) {
 	m.cfg.DiskHourLimitGB = 60
 	m.cfg.Ignore = []string{"Runaway"}
 	src.set(10, 1, 0)
-	src.diskList = []diskCounter{{"a", 0}}
+	src.diskList = []diskCounter{{ID: "a", Written: 0}}
 	m.sample(t0)
 	src.set(10, 1, gb(80)) // may have gone to an excluded disk
-	src.diskList = []diskCounter{{"a", gb(70)}}
+	src.diskList = []diskCounter{{ID: "a", Written: gb(70)}}
 	now := t0.Add(10 * time.Second)
 	m.sample(now)
 	got := m.evaluate(now)
@@ -479,14 +482,14 @@ func TestDiskAlertIsIndependentOfKnownApps(t *testing.T) {
 
 func TestDiskDayRuleWhenHourUnderLimit(t *testing.T) {
 	m, src := newTestMonitor()
-	src.diskList = []diskCounter{{"a", 0}}
+	src.diskList = []diskCounter{{ID: "a", Written: 0}}
 	m.sample(t0)
 	now := t0
 	var written uint64
 	for h := 0; h < 10; h++ {
 		now = now.Add(time.Hour)
 		written += gb(25)
-		src.diskList = []diskCounter{{"a", written}}
+		src.diskList = []diskCounter{{ID: "a", Written: written}}
 		m.sample(now)
 	}
 	got := m.evaluate(now)

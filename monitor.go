@@ -16,6 +16,7 @@ type procCounter struct {
 type diskCounter struct {
 	ID      string
 	Written uint64 // bytes written since the disk appeared
+	Name    string // for people, e.g. "Internal SSD · APPLE SSD AP1024Z"
 }
 
 type procIdentity struct {
@@ -28,6 +29,9 @@ type procIdentity struct {
 type source interface {
 	processes(dst []procCounter) ([]procCounter, error)
 	disks(dst []diskCounter, includeExternal bool) ([]diskCounter, error)
+	// swapWritten is the bytes the OS has written to its swap since boot;
+	// ok is false where it can't be read.
+	swapWritten() (uint64, bool)
 	identify(pid int32, start uint64) (procIdentity, bool)
 }
 
@@ -56,10 +60,24 @@ type groupState struct {
 	prompting   bool
 }
 
-type diskBaseline struct {
+type diskState struct {
 	written uint64
 	seen    uint32
+	present bool
+	name    string
+	hour    window
+	day     window
 }
+
+type swapState struct {
+	written uint64
+	known   bool
+	hour    window
+	day     window
+}
+
+// swapGroupName is how swap appears among the apps in a disk warning.
+const swapGroupName = "Memory swap (macOS)"
 
 type monitor struct {
 	src     source
@@ -69,7 +87,8 @@ type monitor struct {
 	procs  map[int32]*procState
 	groups map[string]*groupState
 	disk   *groupState
-	disks  map[string]diskBaseline
+	disks  map[string]*diskState
+	swap   swapState
 
 	gen          uint32
 	primed       bool
@@ -91,7 +110,8 @@ func newMonitor(src source, cfg config, selfPID int32) *monitor {
 		procs:   make(map[int32]*procState, 512),
 		groups:  make(map[string]*groupState, 32),
 		disk:    newGroup(diskGroupName, diskGroupName),
-		disks:   make(map[string]diskBaseline, 4),
+		disks:   make(map[string]*diskState, 4),
+		swap:    swapState{hour: newWindow(60, 60), day: newWindow(24, 3600)},
 		procBuf: make([]procCounter, 0, 1024),
 		diskBuf: make([]diskCounter, 0, 8),
 	}
@@ -118,6 +138,7 @@ func (m *monitor) sample(now time.Time) error {
 	}
 	procErr := m.sampleProcesses(nowUnix)
 	m.sampleDisks(nowUnix)
+	m.sampleSwap(nowUnix)
 	// Priming means "a baseline of every process exists"; a failed snapshot
 	// gives none, and the next one must not count lifetime history as new.
 	if procErr == nil {
@@ -203,6 +224,18 @@ func (m *monitor) dropProc(pid int32, st *procState) {
 	delete(m.procs, pid)
 }
 
+func (m *monitor) sampleSwap(nowUnix int64) {
+	written, ok := m.src.swapWritten()
+	if !ok {
+		return
+	}
+	if m.swap.known && written > m.swap.written {
+		m.swap.hour.add(nowUnix, written-m.swap.written)
+		m.swap.day.add(nowUnix, written-m.swap.written)
+	}
+	m.swap.written, m.swap.known = written, true
+}
+
 func (m *monitor) sampleDisks(nowUnix int64) {
 	disks, err := m.src.disks(m.diskBuf[:0], m.cfg.IncludeExternalDisk)
 	m.diskBuf = disks[:0]
@@ -214,16 +247,39 @@ func (m *monitor) sampleDisks(nowUnix int64) {
 	m.diskOK = true
 	var delta uint64
 	for _, d := range disks {
-		// A disk that appears after priming is baselined, not counted: its
-		// counter holds writes from before we could see it.
-		if prev, ok := m.disks[d.ID]; ok && d.Written >= prev.written {
-			delta += d.Written - prev.written
+		st := m.disks[d.ID]
+		if st != nil && d.Name != "" && st.name != "" && d.Name != st.name {
+			// Another drive under a reused ID: keep the old one's history
+			// under its own key so its writes aren't given to this one.
+			m.disks[fmt.Sprintf("%s\x00gone%d", d.ID, m.gen)] = st
+			st = nil
 		}
-		m.disks[d.ID] = diskBaseline{written: d.Written, seen: m.gen}
+		switch {
+		case st == nil:
+			// A disk that appears after priming is baselined, not counted: its
+			// counter holds writes from before we could see it.
+			st = &diskState{hour: newWindow(60, 60), day: newWindow(24, 3600)}
+			m.disks[d.ID] = st
+		case st.present && d.Written >= st.written:
+			if dd := d.Written - st.written; dd > 0 {
+				st.hour.add(nowUnix, dd)
+				st.day.add(nowUnix, dd)
+				delta += dd
+			}
+		}
+		st.written, st.seen, st.present = d.Written, m.gen, true
+		if d.Name != "" {
+			st.name = d.Name
+		}
 	}
-	for id, b := range m.disks {
-		if b.seen != m.gen {
-			delete(m.disks, id)
+	// A disk that went away keeps its share of the day so warnings can still
+	// name it; if it comes back it is baselined again.
+	for id, st := range m.disks {
+		if st.seen != m.gen {
+			st.present = false
+			if st.day.total(nowUnix) == 0 {
+				delete(m.disks, id)
+			}
 		}
 	}
 	if delta > 0 {
@@ -264,7 +320,9 @@ type alert struct {
 	Rate        float64 // bytes per second in the latest sample
 	Targets     []target
 	Top         []groupTotal
+	Disks       []groupTotal // where a disk alert's writes went
 	AutoQuit    bool
+	Test        bool // from `ssdwatch test-alert`
 }
 
 func (m *monitor) currentRate(g *groupState) float64 {
@@ -349,7 +407,45 @@ func (m *monitor) evaluateDisk(now time.Time) *alert {
 	a.Group = g.name
 	a.Rate = m.currentRate(g)
 	a.Top = m.topGroups(nowUnix, hourly, 5)
+	if swap := m.swapTotal(nowUnix, hourly); swap > 0 {
+		a.Top = append(a.Top, groupTotal{Name: swapGroupName, Bytes: swap})
+		sort.SliceStable(a.Top, func(i, j int) bool { return a.Top[i].Bytes > a.Top[j].Bytes })
+		a.Top = a.Top[:min(len(a.Top), 5)]
+	}
+	a.Disks = m.diskShares(nowUnix, hourly)
 	return a
+}
+
+func (m *monitor) swapTotal(nowUnix int64, hourly bool) uint64 {
+	if hourly {
+		return m.swap.hour.total(nowUnix)
+	}
+	return m.swap.day.total(nowUnix)
+}
+
+func (m *monitor) diskShares(nowUnix int64, hourly bool) []groupTotal {
+	var shares []groupTotal
+	for id, st := range m.disks {
+		b := st.day.total(nowUnix)
+		if hourly {
+			b = st.hour.total(nowUnix)
+		}
+		if b == 0 {
+			continue
+		}
+		name := st.name
+		if name == "" {
+			name = "Disk " + id
+		}
+		shares = append(shares, groupTotal{Name: name, Bytes: b})
+	}
+	sort.Slice(shares, func(i, j int) bool {
+		if shares[i].Bytes != shares[j].Bytes {
+			return shares[i].Bytes > shares[j].Bytes
+		}
+		return shares[i].Name < shares[j].Name
+	})
+	return shares
 }
 
 func (m *monitor) targetsFor(g *groupState, nowUnix int64) []target {
@@ -470,6 +566,9 @@ func (m *monitor) liveTargets(a alert, now time.Time) []target {
 }
 
 func (a alert) title() string {
+	if a.Test {
+		return "SSD Write Watcher (test)"
+	}
 	if a.AutoQuit {
 		return "SSD Write Watcher stopped " + a.Group
 	}
@@ -481,9 +580,21 @@ func (a alert) title() string {
 
 func (a alert) summary() string {
 	if a.Kind == alertDisk {
-		return fmt.Sprintf("%s written to disk in %s.", formatBytes(a.Bytes), a.WindowLabel)
+		return fmt.Sprintf("%s written to disk in %s%s.", formatBytes(a.Bytes), a.WindowLabel, diskSplit(a.Disks))
 	}
 	return fmt.Sprintf("%s wrote %s in %s.", a.Group, formatBytes(a.Bytes), a.WindowLabel)
+}
+
+// diskSplit is the per-disk breakdown for the warning history.
+func diskSplit(disks []groupTotal) string {
+	if len(disks) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(disks))
+	for _, d := range disks {
+		parts = append(parts, d.Name+" "+formatBytes(d.Bytes))
+	}
+	return " (" + strings.Join(parts, ", ") + ")"
 }
 
 func (a alert) message() string {
@@ -523,6 +634,12 @@ func (a alert) message() string {
 			b.WriteString("\nThese processes were terminated automatically (autoQuitProcessHourLimitGB).\n")
 		}
 	} else {
+		if len(a.Disks) > 0 {
+			fmt.Fprintf(&b, "\nWhere the writes went (%s):\n", a.WindowLabel)
+			for _, d := range a.Disks {
+				fmt.Fprintf(&b, "• %s: %s\n", d.Name, formatBytes(d.Bytes))
+			}
+		}
 		if len(a.Top) > 0 {
 			fmt.Fprintf(&b, "\nApps writing the most (%s):\n", a.WindowLabel)
 			for _, t := range a.Top {

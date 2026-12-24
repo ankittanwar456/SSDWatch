@@ -10,6 +10,19 @@ package main
 #include <sys/sysctl.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
+
+// The host port is kept: each mach_host_self() call adds a port reference.
+static mach_port_t ssd_host;
+
+static int ssd_swapouts(uint64_t *bytes) {
+	if (ssd_host == MACH_PORT_NULL) ssd_host = mach_host_self();
+	vm_statistics64_data_t vm;
+	mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+	if (host_statistics64(ssd_host, HOST_VM_INFO64, (host_info64_t)&vm, &n) != KERN_SUCCESS) return -1;
+	*bytes = (uint64_t)vm.swapouts * (uint64_t)vm_kernel_page_size;
+	return 0;
+}
 
 static int ssd_list_pids(int *buf, int cap) {
 	return proc_listallpids(buf, cap * (int)sizeof(int));
@@ -89,6 +102,29 @@ static int ssd_bytes_written(io_registry_entry_t e, uint64_t *written) {
 	return rc;
 }
 
+// medium: 0 unknown, 1 solid state, 2 rotational.
+static int ssd_disk_info(uint64_t id, char *name, int cap, int *medium) {
+	io_service_t e = IOServiceGetMatchingService(0, IORegistryEntryIDMatching(id));
+	if (e == 0) return -1;
+	name[0] = 0;
+	*medium = 0;
+	CFTypeRef dc = IORegistryEntrySearchCFProperty(e, kIOServicePlane, CFSTR("Device Characteristics"),
+		kCFAllocatorDefault, kIORegistryIterateRecursively | kIORegistryIterateParents);
+	if (dc != NULL) {
+		if (CFGetTypeID(dc) == CFDictionaryGetTypeID()) {
+			CFTypeRef product = CFDictionaryGetValue((CFDictionaryRef)dc, CFSTR("Product Name"));
+			if (product != NULL && CFGetTypeID(product) == CFStringGetTypeID())
+				CFStringGetCString((CFStringRef)product, name, cap, kCFStringEncodingUTF8);
+			CFTypeRef type = CFDictionaryGetValue((CFDictionaryRef)dc, CFSTR("Medium Type"));
+			if (ssd_cfstring_is(type, CFSTR("Solid State"))) *medium = 1;
+			else if (ssd_cfstring_is(type, CFSTR("Rotational"))) *medium = 2;
+		}
+		CFRelease(dc);
+	}
+	IOObjectRelease(e);
+	return 0;
+}
+
 typedef struct {
 	uint64_t id;
 	uint64_t written;
@@ -140,6 +176,8 @@ type sysSource struct {
 	written []uint64
 	start   []uint64
 	disk    []C.ssd_disk
+	names   map[uint64]diskName
+	diskGen uint32
 	pathBuf []byte
 	argBuf  []byte
 }
@@ -150,6 +188,7 @@ func newSource() (*sysSource, error) {
 		written: make([]uint64, 2048),
 		start:   make([]uint64, 2048),
 		disk:    make([]C.ssd_disk, 32),
+		names:   make(map[uint64]diskName, 4),
 		pathBuf: make([]byte, C.PROC_PIDPATHINFO_MAXSIZE),
 	}, nil
 }
@@ -193,14 +232,55 @@ func (s *sysSource) disks(dst []diskCounter, includeExternal bool) ([]diskCounte
 	if n < 0 {
 		return dst, errors.New("IOKit disk statistics unavailable")
 	}
+	s.diskGen++
 	for i := 0; i < n; i++ {
+		d := s.disk[i]
 		dst = append(dst, diskCounter{
-			ID:      strconv.FormatUint(uint64(s.disk[i].id), 16),
-			Written: uint64(s.disk[i].written),
+			ID:      strconv.FormatUint(uint64(d.id), 16),
+			Written: uint64(d.written),
+			Name:    s.diskName(uint64(d.id), d.external != 0),
 		})
+	}
+	for id, e := range s.names {
+		if e.seen != s.diskGen {
+			delete(s.names, id)
+		}
 	}
 	return dst, nil
 }
+
+func (s *sysSource) swapWritten() (uint64, bool) {
+	var b C.uint64_t
+	if C.ssd_swapouts(&b) != 0 {
+		return 0, false
+	}
+	return uint64(b), true
+}
+
+type diskName struct {
+	label string
+	seen  uint32
+}
+
+// diskName looks a disk up once; registry IDs are not reused while the
+// system runs, so a cached name can't go stale.
+func (s *sysSource) diskName(id uint64, external bool) string {
+	e, ok := s.names[id]
+	if !ok {
+		var buf [128]C.char
+		var medium C.int
+		if C.ssd_disk_info(C.uint64_t(id), &buf[0], C.int(len(buf)), &medium) == 0 {
+			e.label = diskLabel(external, mediumNames[int(medium)], C.GoString(&buf[0]))
+		} else {
+			e.label = diskLabel(external, "", "")
+		}
+	}
+	e.seen = s.diskGen
+	s.names[id] = e
+	return e.label
+}
+
+var mediumNames = map[int]string{1: "SSD", 2: "hard disk"}
 
 func currentStart(pid int32) (uint64, bool) {
 	var start C.uint64_t
@@ -299,47 +379,9 @@ func acquireSingleInstance(dir string) (func(), error) {
 	return func() { f.Close() }, nil
 }
 
-const dialogScript = `on run argv
-	set theTitle to item 1 of argv
-	set theSummary to item 2 of argv
-	set theMessage to item 3 of argv
-	try
-		display notification theSummary with title theTitle
-	end try
-	if (item 4 of argv) is "1" then
-		set theButtons to {"Mute 24h", "Remind Me Later", "Quit Processes"}
-	else
-		set theButtons to {"Mute 24h", "Remind Me Later"}
-	end if
-	activate
-	set r to display dialog theMessage with title theTitle buttons theButtons default button "Remind Me Later" with icon caution giving up after 1800
-	if gave up of r then return "gave up"
-	return button returned of r
-end run`
-
 const notifyScript = `on run argv
 	display notification (item 2 of argv) with title (item 1 of argv)
 end run`
-
-func prompt(title, summary, message string, canQuit bool) choice {
-	quitFlag := "0"
-	if canQuit {
-		quitFlag = "1"
-	}
-	out, err := exec.Command("osascript", "-e", dialogScript, title, summary, message, quitFlag).Output()
-	if err != nil {
-		return choiceDismissed
-	}
-	switch strings.TrimSpace(string(out)) {
-	case "Quit Processes":
-		return choiceQuit
-	case "Mute 24h":
-		return choiceMute
-	case "Remind Me Later":
-		return choiceRemind
-	}
-	return choiceDismissed
-}
 
 func notify(title, message string) {
 	_ = exec.Command("osascript", "-e", notifyScript, title, truncate(message, 240)).Run()
@@ -402,8 +444,17 @@ func installAgent() error {
 	if err := os.WriteFile(plistPath, []byte(launchPlist(dest)), 0o644); err != nil {
 		return err
 	}
-	if out, err := exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput(); err != nil {
-		return fmt.Errorf("launchctl bootstrap: %v: %s", err, strings.TrimSpace(string(out)))
+	// bootout returns before launchd has finished removing the old agent, and
+	// bootstrap fails with an I/O error until it has.
+	var out []byte
+	for attempt := 0; ; attempt++ {
+		if out, err = exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput(); err == nil {
+			break
+		}
+		if attempt == 10 {
+			return fmt.Errorf("launchctl bootstrap: %v: %s", err, strings.TrimSpace(string(out)))
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 	cfgPath, _ := defaultConfigPath()
 	if _, _, err := loadConfig(cfgPath); err != nil {

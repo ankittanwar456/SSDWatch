@@ -155,7 +155,7 @@ func handleAlert(m *monitor, a alert, now time.Time, results chan<- promptResult
 			recover()
 			results <- promptResult{alert: a, choice: c}
 		}()
-		c = prompt(a.title(), a.summary(), a.message(), canQuit)
+		c = prompt(a, canQuit)
 	}()
 }
 

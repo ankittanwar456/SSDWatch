@@ -10,8 +10,8 @@ write counter per process and one per disk, then compares rolling 1-hour and
 
 ## What happens when something goes wrong
 
-When an app goes over a limit, a dialog names it and shows how much it wrote, how
-fast it is writing now, and which processes are doing it. You pick one of:
+When an app goes over a limit, a warning names it and shows how much it wrote, your
+limit, how fast it is writing now, and which processes are doing it. You pick one of:
 
 | Choice | macOS button | Windows button | Effect |
 |---|---|---|---|
@@ -25,7 +25,14 @@ app that started them.
 
 A second check watches the total written to the disks themselves. It catches writers
 the per-app check can't see: system processes, other users' processes, and processes
-that start and exit between two samples.
+that start and exit between two samples. Its warning shows which disk took the writes
+(for example "Internal SSD · APPLE SSD AP1024Z" or "External SSD · Samsung PSSD T7") and,
+on macOS, how much of it was memory swap.
+
+On macOS the warning is its own window that stays above other windows until you
+answer. It also shows how long a typical SSD would last at the current pace. Close it with its close button, Esc or ⌘W (the same as Remind Me Later), or
+use "Open Activity Monitor" to look closer. Unanswered, it closes itself after 30
+minutes. It runs as a short-lived separate process, so the watcher itself stays small.
 
 ## Install
 
@@ -138,16 +145,18 @@ A problem that repeats every sample (for example, the process list can't be read
 logged at most once an hour. The log is capped at two 1 MB files.
 
 `ssdwatch run --dry-run` runs in the foreground, prints warnings instead of showing
-dialogs, and never terminates anything. `ssdwatch test-alert` shows a sample dialog.
+dialogs, and never terminates anything. `ssdwatch test-alert` shows a sample app
+warning and `ssdwatch test-alert disk` a sample disk warning; neither stops anything.
+`ssdwatch disks` lists the disks being watched and what each has written since it was
+attached.
 
 ## Limits worth knowing
 
-- **macOS:** a normal user can only read the per-process counters of its own
+- **macOS:** needs macOS 13 or later. A normal user can only read the per-process counters of its own
   processes. System processes still count in the whole-disk check.
 - **Windows:** per-process numbers are write requests made by the process. They can
   include pipe and device writes, not just files. The whole-disk check uses Windows'
-  physical disk counters. Builds are 64-bit only. The Windows build compiles and
-  passes vet, but has not been run on a real Windows machine yet.
+  physical disk counters. Builds are 64-bit only.
 - Processes count together only when they certainly run the same program: an app
   and its helpers, or the same script or file given by full path. Anything less
   certain (a relative script, inline code, an unfamiliar launcher) is judged on its

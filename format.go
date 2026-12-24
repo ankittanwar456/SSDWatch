@@ -56,3 +56,19 @@ func truncate(s string, max int) string {
 }
 
 func isRuneStart(b byte) bool { return b&0xC0 != 0x80 }
+
+// diskLabel names a disk the way a person would recognise it, such as
+// "External SSD · Samsung PSSD T7".
+func diskLabel(external bool, kind, model string) string {
+	if kind == "" {
+		kind = "disk"
+	}
+	label := "Internal " + kind
+	if external {
+		label = "External " + kind
+	}
+	if model = strings.TrimSpace(model); model != "" {
+		label += " · " + model
+	}
+	return label
+}
